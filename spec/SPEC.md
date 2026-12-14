@@ -778,6 +778,25 @@ Proposed, pending your answers below — not yet decided:
   (f) engine empty-source counts as third-party (CONNECT gets
   `$third-party` coverage; CLI/nav pass self-source).
 
+### Release 1.0.0 (2026-12-14)
+
+- Public repo: https://github.com/jl485002170020-bit/rustbrave (MIT).
+  Release `v1.0.0` ("Version 1") carries exactly one asset,
+  `rustbravesetup.exe` (6,043,648 bytes at release time).
+- Installer: standalone crate `tools/setup/` (own Cargo.toml and
+  target dir — kept out of the root package because a third bin
+  there breaks `spec check` binary discovery, which then runs the
+  build-script artifact instead of the app; found live). Branded
+  tao+wry wizard (wordmark page, install path, spinner,
+  done/error states), per-user install to
+  `%LOCALAPPDATA%\Programs\RustBrave`, Start-menu + Desktop
+  shortcuts, HKCU uninstall registry entry, self-copy for
+  `--uninstall` with detached temp-copy cleanup. Verified
+  end-to-end live (`ui-setup-check.ps1`: install → launch from
+  wizard → uninstall cleanup).
+- Build: `pwsh tools\build-setup.ps1` (payloads first, then the
+  setup crate, which embeds them via `include_bytes!`).
+
 ### Future-work feasibility spike (Context7 + pinned wry 0.58.2 source)
 
 - Incognito tabs: FEASIBLE — `WebViewBuilder::with_incognito(bool)` exists
