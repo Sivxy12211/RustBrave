@@ -1,0 +1,4 @@
+bin.name = "rustbrave"
+args = ["download-name", "https://example.com/stra%C3%9Fe.zip"]
+status.code = 0
+fs.sandbox = true

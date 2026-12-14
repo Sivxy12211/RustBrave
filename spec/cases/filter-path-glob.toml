@@ -1,0 +1,7 @@
+bin.name = "rustbrave"
+args = ["blocked", "http://example.com/ads/123/banner"]
+status.code = 0
+fs.sandbox = true
+
+[env.add]
+RUSTBRAVE_DATA_DIR = "data"

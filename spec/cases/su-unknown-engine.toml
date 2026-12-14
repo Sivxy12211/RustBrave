@@ -1,0 +1,4 @@
+bin.name = "rustbrave"
+args = ["search-url", "bing", "hello"]
+status.code = 2
+fs.sandbox = true

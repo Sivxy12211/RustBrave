@@ -1,0 +1,3 @@
+! source list
+||added.example^
+||opts.example^$third-party

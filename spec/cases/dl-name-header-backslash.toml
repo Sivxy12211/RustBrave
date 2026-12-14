@@ -1,0 +1,4 @@
+bin.name = "rustbrave"
+args = ["download-name", "https://example.com/x", "..\\..\\evil.bat"]
+status.code = 0
+fs.sandbox = true

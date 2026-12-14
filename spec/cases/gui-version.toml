@@ -1,0 +1,4 @@
+bin.name = "rustbrave-gui"
+args = ["--version"]
+status.code = 0
+fs.sandbox = true

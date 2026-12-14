@@ -1,0 +1,43 @@
+! RustBrave bundled starter list: major trackers and analytics (domain rules only).
+! Seeded into <data dir>/filters on first GUI run; edit or remove freely.
+! For fuller coverage add your own list with: rustbrave list-add <path>
+||google-analytics.com^
+||googletagmanager.com^
+||connect.facebook.net^
+||facebook.net^
+||bat.bing.net^
+||analytics.tiktok.com^
+||snap.licdn.com^
+||sc-static.net^
+||ct.pinterest.com^
+||clarity.ms^
+||script.hotjar.com^
+||edge.fullstory.com^
+||rs.fullstory.com^
+||cdn.mouseflow.com^
+||quantserve.com^
+||scorecardresearch.com^
+||bam.nr-data.net^
+||js-agent.newrelic.com^
+||mc.yandex.ru^
+||demdex.net^
+||omtrdc.net^
+||everesttech.net^
+||assets.adobedtm.com^
+||tags.tiqcdn.com^
+||cdn.krxd.net^
+||bluekai.com^
+||moatads.com^
+||tapad.com^
+||secure-us.imrworldwide.com^
+||chartbeat.net^
+||clicktale.net^
+||cdn.logrocket.io^
+||cdn.inspectlet.com^
+||dev.visualwebsiteoptimizer.com^
+||cdn.optimizely.com^
+||cdn.segment.com^
+||api2.amplitude.com^
+||api.mixpanel.com^
+||cdn.heapanalytics.com^
+||static.ads-twitter.com^

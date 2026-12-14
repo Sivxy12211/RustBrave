@@ -1,0 +1,4 @@
+bin.name = "rustbrave"
+args = ["--help"]
+status.code = 0
+fs.sandbox = true

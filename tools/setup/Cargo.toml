@@ -1,0 +1,19 @@
+[package]
+name = "rustbrave-setup"
+version = "1.0.0"
+edition = "2024"
+
+# Standalone installer wizard (tao + wry). Kept OUT of the root package
+# on purpose: an extra bin there breaks rust-anything's binary
+# discovery during `spec check`. Build via tools/build-setup.ps1,
+# which builds the root payloads first (this crate embeds them).
+
+[dependencies]
+serde_json = "1.0.157"
+tao = "0.38.0"
+wry = "0.58.2"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

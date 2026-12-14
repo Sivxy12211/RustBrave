@@ -1,0 +1,17 @@
+rustbrave 1.0.0
+Usage:
+  rustbrave                      launch the browser
+  rustbrave resolve <text>       print the URL for address-bar text
+  rustbrave blocked <url>        print blocked or allowed
+  rustbrave lists                print the filter lists and their rule counts
+  rustbrave list-add <path>      copy a filter list into the filters folder
+  rustbrave list-remove <name>   delete a filter list
+  rustbrave download-name <url> [filename]  print the sanitized download filename
+  rustbrave search-url <engine> <text>  print the search URL for an engine
+  rustbrave theme [light|dark|system]  print or set the theme setting
+  rustbrave blocker [on|off]    print or set the master blocker switch
+  rustbrave shields <url> [up|down]  print or set shields for a site
+  rustbrave tile <host>          print the letter-tile fallback for a host
+  rustbrave favicon-path <url>   print the cached favicon filename for a URL
+  rustbrave --help               show this help
+  rustbrave --version            show the version

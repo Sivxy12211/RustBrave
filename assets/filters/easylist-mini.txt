@@ -1,0 +1,45 @@
+! RustBrave bundled starter list: major ad networks (domain rules only).
+! Seeded into <data dir>/filters on first GUI run; edit or remove freely.
+! For fuller coverage add your own list with: rustbrave list-add <path>
+||doubleclick.net^
+||googlesyndication.com^
+||pagead2.googlesyndication.com^
+||googleadservices.com^
+||adservice.google.com^
+||amazon-adsystem.com^
+||adnxs.com^
+||adsrvr.org^
+||criteo.com^
+||criteo.net^
+||pubmatic.com^
+||rubiconproject.com^
+||casalemedia.com^
+||smartadserver.com^
+||taboola.com^
+||outbrain.com^
+||mgid.com^
+||exoclick.com^
+||popcash.net^
+||adcash.com^
+||adsterra.com^
+||media.net^
+||revcontent.com^
+||adblade.com^
+||advertising.com^
+||atdmt.com^
+||sovrn.com^
+||triplelift.com^
+||sharethrough.com^
+||openx.net^
+||gumgum.com^
+||buysellads.com^
+||carbonads.net^
+||ads.yahoo.com^
+||bidswitch.net^
+||ad.gtimg.cn^
+||nativo.net^
+||freewheel.tv^
+||springserve.com^
+||adsafeprotected.com^
+||doubleverify.com^
+||integralads.com^

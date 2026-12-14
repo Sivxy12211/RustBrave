@@ -1,0 +1,7 @@
+! comments are ignored
+[Adblock Plus 2.0]
+||ok.example^
+||opts.example^$third-party
+/regex-rule/
+example.com##.ad
+0.0.0.0 hosts.example

@@ -1,0 +1,7 @@
+bin.name = "rustbrave"
+args = ["blocked", "https://www.google-analytics.com/analytics.js"]
+status.code = 0
+fs.sandbox = true
+
+[env.add]
+RUSTBRAVE_DATA_DIR = "data"

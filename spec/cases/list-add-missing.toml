@@ -1,0 +1,4 @@
+bin.name = "rustbrave"
+args = ["list-add"]
+status.code = 2
+fs.sandbox = true

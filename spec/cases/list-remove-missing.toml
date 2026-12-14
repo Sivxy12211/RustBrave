@@ -1,0 +1,4 @@
+bin.name = "rustbrave"
+args = ["list-remove"]
+status.code = 2
+fs.sandbox = true

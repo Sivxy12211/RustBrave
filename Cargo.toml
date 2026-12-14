@@ -1,0 +1,26 @@
+[package]
+name = "rustbrave"
+version = "1.0.0"
+edition = "2024"
+default-run = "rustbrave"
+
+[dependencies]
+adblock = { version = "0.11", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+rmp = "=0.8.13" # pin: adblock's rmp-serde 0.15.5 breaks on rmp 0.8.15 (read_data_* removed)
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tao = "0.38.0"
+wry = "0.58.2"
+
+[[bin]]
+name = "rustbrave"
+path = "src/main.rs"
+
+[[bin]]
+name = "rustbrave-gui"
+path = "src/bin/rustbrave-gui.rs"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
