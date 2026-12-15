@@ -8,6 +8,7 @@ Usage:
   rustbrave list-remove <name>   delete a filter list
   rustbrave download-name <url> [filename]  print the sanitized download filename
   rustbrave search-url <engine> <text>  print the search URL for an engine
+  rustbrave suggest <text>       print ranked local suggestions (url, title, kind)
   rustbrave theme [light|dark|system]  print or set the theme setting
   rustbrave blocker [on|off]    print or set the master blocker switch
   rustbrave shields <url> [up|down]  print or set shields for a site

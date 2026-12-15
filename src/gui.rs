@@ -9,10 +9,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tao::dpi::LogicalSize as TaoLogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tao::window::{Window, WindowBuilder};
+#[cfg(windows)]
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Window, WindowBuilder, WindowId};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 
 use wry::{PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder};
+#[cfg(windows)]
+use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 use crate::core;
 use crate::favicon;
@@ -46,15 +50,51 @@ fn window_icon() -> Option<tao::window::Icon> {
 enum Source {
     Chrome,
     Tab(u64),
+    Panel,
 }
 
+#[derive(Clone)]
 enum UserEvent {
-    Ipc { from: Source, msg: String },
-    Navigated { tab: u64, url: String },
-    PageLoad { tab: u64, started: bool },
-    DownloadStarted { partial: PathBuf },
-    DownloadCompleted { partial: PathBuf },
-    DownloadFailed { url: String },
+    Ipc {
+        from: Source,
+        msg: String,
+    },
+    Navigated {
+        tab: u64,
+        url: String,
+    },
+    PageLoad {
+        tab: u64,
+        started: bool,
+    },
+    DownloadStarted {
+        partial: PathBuf,
+    },
+    DownloadCompleted {
+        partial: PathBuf,
+    },
+    DownloadFailed {
+        url: String,
+    },
+    /// Create the popup webview on the next loop tick (WebView2 rejects
+    /// controller creation on a just-created window: 0x8007139F).
+    MakePanelView,
+    /// Opt-in remote suggestions fetched off-thread for `query`.
+    RemoteSuggestions {
+        tab: Option<u64>,
+        query: String,
+        items: Vec<String>,
+    },
+}
+
+/// Which floating panel the popup window is currently showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelKind {
+    History,
+    Downloads,
+    Shields,
+    Media,
+    Suggest,
 }
 
 /// Playback state reported by the injected page script (`media` IPC).
@@ -175,12 +215,33 @@ struct App {
     media_open: bool,
     settings_engine: core::SearchEngine,
     settings_theme: String,
+    suggest_remote: bool,
     theme: &'static str,
     favicons: HashMap<String, String>,
     downloads: Vec<DownloadItem>,
     next_dl_id: u64,
     shared_downloads: SharedDownloads,
     debug: bool,
+    /// Floating-panel popup (created lazily on first open; None = the
+    /// panels fall back to in-chrome strips).
+    panel_window: Option<Window>,
+    panel_view: Option<WebView>,
+    panel_id: Option<WindowId>,
+    main_id: Option<WindowId>,
+    panel_shown: Option<PanelKind>,
+    /// Popup creation ultimately failed; panels use the in-chrome fallback.
+    panel_failed: bool,
+    panel_init_queued: bool,
+    /// Address-bar suggestion dropdown showing in the popup.
+    suggest_open: bool,
+    suggest_items: usize,
+    suggest_query: String,
+    /// Last address-bar suggest payload, replayed when the popup webview
+    /// finishes creating after the first suggest request.
+    suggest_payload: Option<String>,
+    /// Physical (x, y, w, h) measured from the address bar by chrome JS.
+    suggest_rect: Option<(i32, i32, u32, u32)>,
+    target: Option<EventLoopWindowTarget<UserEvent>>,
 }
 
 pub fn launch() -> u8 {
@@ -220,12 +281,26 @@ pub fn launch() -> u8 {
         media_open: false,
         settings_engine: core::engine_or_google(&settings.search_engine),
         settings_theme,
+        suggest_remote: settings.suggest_remote,
         theme,
         favicons: favicon::load_cache_map().into_iter().collect(),
         downloads: Vec::new(),
         next_dl_id: 1,
         shared_downloads: Arc::new(Mutex::new(HashMap::new())),
         debug: std::env::var_os("RUSTBRAVE_DEBUG").is_some(),
+        panel_window: None,
+        panel_view: None,
+        panel_id: None,
+        main_id: None,
+        panel_shown: None,
+        panel_failed: false,
+        panel_init_queued: false,
+        suggest_open: false,
+        suggest_items: 0,
+        suggest_query: String::new(),
+        suggest_payload: None,
+        suggest_rect: None,
+        target: None,
     };
     if let Err(message) = app.init(&event_loop) {
         eprintln!("rustbrave: {message}");
@@ -245,13 +320,40 @@ pub fn launch() -> u8 {
                 }
             }
             Event::WindowEvent {
-                event: WindowEvent::Resized(size),
-                ..
-            } => app.on_resize(size.width, size.height),
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => *control_flow = ControlFlow::Exit,
+                window_id, event, ..
+            } => match event {
+                WindowEvent::Resized(size) => {
+                    if Some(window_id) == app.panel_id {
+                        app.on_panel_resized(size.width, size.height);
+                    } else if Some(window_id) == app.main_id {
+                        app.on_resize(size.width, size.height);
+                    }
+                }
+                WindowEvent::CloseRequested => {
+                    if Some(window_id) == app.panel_id {
+                        app.on_panel_close_requested();
+                    } else if Some(window_id) == app.main_id {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+                WindowEvent::Moved(_) => {
+                    if Some(window_id) == app.main_id {
+                        app.sync_panel();
+                    }
+                }
+                WindowEvent::KeyboardInput { event: key, .. } => {
+                    // Esc dismissal at the window level too: keystrokes can
+                    // land on the popup window frame instead of its webview.
+                    if Some(window_id) == app.panel_id
+                        && key.state == tao::event::ElementState::Pressed
+                        && key.physical_key == tao::keyboard::KeyCode::Escape
+                    {
+                        app.on_panel_close_requested();
+                        app.refocus_chrome();
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     })
@@ -259,6 +361,7 @@ pub fn launch() -> u8 {
 
 impl App {
     fn init(&mut self, target: &EventLoopWindowTarget<UserEvent>) -> Result<(), String> {
+        self.target = Some(target.clone());
         let window = WindowBuilder::new()
             .with_title("RustBrave")
             .with_window_icon(window_icon())
@@ -266,6 +369,7 @@ impl App {
             .with_min_inner_size(TaoLogicalSize::new(640.0, 420.0))
             .build(target)
             .map_err(|e| format!("could not create window: {e}"))?;
+        self.main_id = Some(window.id());
         let inner = window.inner_size();
         self.phys_size = (f64::from(inner.width), f64::from(inner.height));
         self.scale = window.scale_factor();
@@ -300,20 +404,28 @@ impl App {
     }
 
     fn chrome_h(&self) -> f64 {
+        // Panels float in a native popup window and never consume chrome
+        // height (opening one must not move the page). Only when the popup
+        // could not be created do they fall back to in-chrome strips.
+        let in_chrome = self.panel_failed;
         TABS_AND_TOOLBAR_H
             + if self.find_visible { FIND_BAR_H } else { 0.0 }
-            + if self.history_open {
+            + if in_chrome && self.history_open {
                 HISTORY_PANEL_H
             } else {
                 0.0
             }
-            + if self.downloads_open { DL_PANEL_H } else { 0.0 }
-            + if self.shields_open {
+            + if in_chrome && self.downloads_open {
+                DL_PANEL_H
+            } else {
+                0.0
+            }
+            + if in_chrome && self.shields_open {
                 SHIELDS_PANEL_H
             } else {
                 0.0
             }
-            + if self.media_open {
+            + if in_chrome && self.media_open {
                 let rows = self.tabs.iter().filter(|t| t.media_seen).count() as f64;
                 30.0 + rows * 47.0
             } else {
@@ -331,6 +443,7 @@ impl App {
         self.scale = scale;
         self.phys_size = (f64::from(phys_w), f64::from(phys_h));
         self.layout();
+        self.sync_panel();
     }
 
     fn layout(&self) {
@@ -365,6 +478,288 @@ impl App {
             if let Some(view) = &tab.view {
                 let _ = view.set_visible(i == self.active);
             }
+        }
+    }
+
+    /// Which panel the popup should show, if any. Toggles already enforce
+    /// exclusivity except shields-vs-history/downloads, so this priority
+    /// order is the deterministic tiebreak. Shields/media additionally
+    /// require their context to exist (an active-tab host / any media
+    /// tab), matching what the in-chrome panels could render.
+    fn panel_kind(&self) -> Option<PanelKind> {
+        if self.panel_failed {
+            return None;
+        }
+        if self.suggest_open {
+            return Some(PanelKind::Suggest);
+        }
+        if self.history_open {
+            return Some(PanelKind::History);
+        }
+        if self.downloads_open {
+            return Some(PanelKind::Downloads);
+        }
+        if self.shields_open
+            && self
+                .active_tab()
+                .is_some_and(|t| !favicon::keyed_host(&t.url).is_empty())
+        {
+            return Some(PanelKind::Shields);
+        }
+        if self.media_open && self.tabs.iter().any(|t| t.media_seen) {
+            return Some(PanelKind::Media);
+        }
+        None
+    }
+
+    fn close_all_panels(&mut self) {
+        self.history_open = false;
+        self.downloads_open = false;
+        self.shields_open = false;
+        self.media_open = false;
+        self.suggest_open = false;
+    }
+
+    /// Create the reusable popup window + webview on first use. Returns
+    /// false when creation fails; callers then keep the in-chrome fallback
+    /// (`panel_view` stays None and `chrome_h` reserves strip height).
+    #[cfg(windows)]
+    fn ensure_panel_window(&mut self) -> bool {
+        if self.panel_failed {
+            return false;
+        }
+        if self.panel_view.is_some() {
+            return true;
+        }
+        if self.panel_window.is_some() {
+            self.queue_panel_view();
+            return true;
+        }
+        let (Some(target), Some(owner)) = (&self.target, &self.window) else {
+            return false;
+        };
+        let owner_hwnd = owner.hwnd();
+        match WindowBuilder::new()
+            .with_title("RustBrave panel")
+            .with_visible(false)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_owner_window(owner_hwnd)
+            .with_inner_size(tao::dpi::PhysicalSize::new(640, 320))
+            .build(target)
+        {
+            Ok(pwin) => {
+                self.panel_id = Some(pwin.id());
+                self.panel_window = Some(pwin);
+                self.queue_panel_view();
+                true
+            }
+            Err(e) => {
+                self.log(&format!("panel window creation failed: {e}"));
+                self.panel_failed = true;
+                false
+            }
+        }
+    }
+
+    fn queue_panel_view(&mut self) {
+        if !self.panel_init_queued && self.panel_view.is_none() && !self.panel_failed {
+            self.panel_init_queued = true;
+            let _ = self.proxy.send_event(UserEvent::MakePanelView);
+        }
+    }
+
+    /// Second half of popup creation, run on the next loop tick: WebView2
+    /// rejects controller creation on a just-created window in the same
+    /// call stack (0x8007139F), but accepts it once the loop has pumped.
+    fn make_panel_view(&mut self) {
+        self.panel_init_queued = false;
+        if self.panel_view.is_some() || self.panel_failed {
+            return;
+        }
+        let Some(pwin) = self.panel_window.as_ref() else {
+            self.panel_failed = true;
+            return;
+        };
+        let proxy = self.proxy.clone();
+        let mut panel_builder = WebViewBuilder::new()
+            .with_html(PANEL_HTML)
+            .with_bounds(rect(0.0, 0.0, 640.0, 320.0))
+            .with_ipc_handler(move |req| {
+                let _ = proxy.send_event(UserEvent::Ipc {
+                    from: Source::Panel,
+                    msg: req.body().clone(),
+                });
+            });
+        // Share the chrome webview's environment: on Windows a second
+        // environment in the same process is rejected (0x8007139F).
+        #[cfg(windows)]
+        if let Some(chrome) = &self.chrome {
+            panel_builder = panel_builder.with_environment(chrome.environment());
+        }
+        let view = panel_builder.build_as_child(pwin);
+        match view {
+            Ok(view) => {
+                self.panel_view = Some(view);
+                self.refresh_chrome();
+                if self.suggest_open
+                    && let Some(payload) = &self.suggest_payload
+                    && let Some(view) = &self.panel_view
+                {
+                    let _ =
+                        view.evaluate_script(&format!("window.rbSugShow&&rbSugShow({payload});"));
+                }
+                self.sync_panel();
+            }
+            Err(e) => {
+                self.log(&format!("panel webview creation failed: {e}"));
+                self.panel_failed = true;
+                self.layout();
+                self.refresh_chrome();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn ensure_panel_window(&mut self) -> bool {
+        false
+    }
+
+    /// Physical (x, y, w, h) for a panel kind, anchored under the toolbar
+    /// inside the main window's client area.
+    fn panel_rect(&self, kind: PanelKind) -> Option<(i32, i32, u32, u32)> {
+        let win = self.window.as_ref()?;
+        let origin = win.inner_position().ok()?;
+        let inner = win.inner_size();
+        let s = self.scale;
+        if kind == PanelKind::Suggest {
+            if let Some(rect) = self.suggest_rect {
+                return Some(rect);
+            }
+            let top = TABS_AND_TOOLBAR_H + if self.find_visible { FIND_BAR_H } else { 0.0 };
+            let w = (f64::from(inner.width) - 390.0 * s).max(320.0 * s);
+            return Some((
+                (f64::from(origin.x) + 158.0 * s).round() as i32,
+                (f64::from(origin.y) + (top + 4.0) * s).round() as i32,
+                w.round() as u32,
+                (330.0 * s).round() as u32,
+            ));
+        }
+        let (w_log, h_log) = match kind {
+            PanelKind::History | PanelKind::Downloads => (720.0, 320.0),
+            PanelKind::Shields => (340.0, 288.0),
+            PanelKind::Suggest => (720.0, 330.0),
+            PanelKind::Media => {
+                let rows = self.tabs.iter().filter(|t| t.media_seen).count() as f64;
+                (340.0, (30.0 + rows * 47.0).max(120.0))
+            }
+        };
+        let max_w = (f64::from(inner.width) - 16.0 * s).max(160.0 * s);
+        let w = (w_log * s).min(max_w);
+        let h = h_log * s;
+        let margin = 8.0 * s;
+        let x = match kind {
+            PanelKind::History | PanelKind::Downloads | PanelKind::Suggest => {
+                f64::from(origin.x) + margin
+            }
+            PanelKind::Shields | PanelKind::Media => {
+                f64::from(origin.x) + f64::from(inner.width) - w - margin
+            }
+        };
+        let top = TABS_AND_TOOLBAR_H + if self.find_visible { FIND_BAR_H } else { 0.0 };
+        let y = f64::from(origin.y) + top * s + 4.0 * s;
+        Some((
+            x.round() as i32,
+            y.round() as i32,
+            w.round() as u32,
+            h.round() as u32,
+        ))
+    }
+
+    /// Show/hide/reposition the popup to match the panel booleans. Safe to
+    /// call after every state change; no-ops in fallback mode.
+    fn sync_panel(&mut self) {
+        let theme = self.theme;
+        let Some(win) = &self.panel_window else {
+            return;
+        };
+        match self.panel_kind() {
+            Some(kind) => {
+                if let Some((x, y, w, h)) = self.panel_rect(kind) {
+                    win.set_inner_size(tao::dpi::PhysicalSize::new(w, h));
+                    win.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+                    if let Some(view) = &self.panel_view {
+                        let _ = view.set_bounds(rect(0.0, 0.0, f64::from(w), f64::from(h)));
+                    }
+                }
+                if let Some(view) = &self.panel_view {
+                    let _ = view.evaluate_script(&format!(
+                        "document.documentElement.dataset.theme={};",
+                        js_json(&theme)
+                    ));
+                }
+                if self.panel_shown != Some(kind) && self.panel_view.is_some() {
+                    self.panel_shown = Some(kind);
+                    self.log(&format!("panel show kind={kind:?}"));
+                    let kind_name = match kind {
+                        PanelKind::History => "history",
+                        PanelKind::Downloads => "downloads",
+                        PanelKind::Shields => "shields",
+                        PanelKind::Media => "media",
+                        PanelKind::Suggest => "suggest",
+                    };
+                    if let Some(view) = &self.panel_view {
+                        let _ = view.evaluate_script(&format!(
+                            "window.rbPanelKind&&rbPanelKind('{kind_name}');"
+                        ));
+                    }
+                    if !win.is_visible() {
+                        win.set_visible(true);
+                    }
+                    // Panels take focus; the suggestion dropdown must not
+                    // (the address bar keeps keyboard focus while typing,
+                    // and its blur handler would hide the dropdown). Showing
+                    // the owned popup activates it, so hand focus back.
+                    if kind != PanelKind::Suggest {
+                        win.set_focus();
+                        if let Some(view) = &self.panel_view {
+                            let _ = view.focus();
+                        }
+                    } else {
+                        self.refocus_chrome();
+                    }
+                }
+            }
+            None => {
+                self.panel_shown = None;
+                if win.is_visible() {
+                    win.set_visible(false);
+                }
+            }
+        }
+    }
+
+    fn on_panel_close_requested(&mut self) {
+        // The popup is chrome, not a document: closing it hides the panel
+        // instead of exiting the app.
+        self.close_all_panels();
+        self.refresh_chrome();
+        self.sync_panel();
+    }
+
+    fn on_panel_resized(&self, w: u32, h: u32) {
+        if let Some(view) = &self.panel_view {
+            let _ = view.set_bounds(rect(0.0, 0.0, f64::from(w), f64::from(h)));
+        }
+    }
+
+    fn refocus_chrome(&self) {
+        if let Some(win) = &self.window {
+            win.set_focus();
+        }
+        if let Some(chrome) = &self.chrome {
+            let _ = chrome.focus();
         }
     }
 
@@ -437,6 +832,7 @@ impl App {
         self.layout();
         self.refresh_chrome();
         self.eval_chrome("if(window.rbFocusAddr)window.rbFocusAddr();");
+        self.sync_panel();
     }
 
     /// Open (or switch to) the rustbrave://settings internal page.
@@ -494,6 +890,7 @@ impl App {
         self.apply_visibility();
         self.layout();
         self.refresh_chrome();
+        self.sync_panel();
     }
 
     fn switch_to(&mut self, idx: usize) {
@@ -503,6 +900,7 @@ impl App {
         self.active = idx;
         self.apply_visibility();
         self.refresh_chrome();
+        self.sync_panel();
     }
 
     /// Returns true when the last tab was closed and the app must exit.
@@ -521,6 +919,7 @@ impl App {
         }
         self.apply_visibility();
         self.refresh_chrome();
+        self.sync_panel();
         false
     }
 
@@ -545,6 +944,7 @@ impl App {
             tab.loading = true;
         }
         self.refresh_chrome();
+        self.sync_panel();
     }
 
     fn handle_user_event(&mut self, event: UserEvent) -> bool {
@@ -553,6 +953,7 @@ impl App {
                 let src = match from {
                     Source::Chrome => "chrome".to_string(),
                     Source::Tab(id) => format!("tab{id}"),
+                    Source::Panel => "panel".to_string(),
                 };
                 self.log(&format!("ipc from={src} msg={:.160}", msg.trim()));
             }
@@ -573,6 +974,15 @@ impl App {
             }
             UserEvent::DownloadFailed { url } => {
                 self.log(&format!("download failed url={url}"));
+            }
+            UserEvent::MakePanelView => {
+                self.log("panel webview init");
+            }
+            UserEvent::RemoteSuggestions { tab, query, items } => {
+                self.log(&format!(
+                    "remote suggestions tab={tab:?} q={query} n={}",
+                    items.len()
+                ));
             }
         }
         match event {
@@ -595,6 +1005,14 @@ impl App {
             }
             UserEvent::DownloadFailed { url } => {
                 self.on_download_failed(&url);
+                false
+            }
+            UserEvent::MakePanelView => {
+                self.make_panel_view();
+                false
+            }
+            UserEvent::RemoteSuggestions { tab, query, items } => {
+                self.apply_remote_suggestions(tab, &query, items);
                 false
             }
         }
@@ -836,6 +1254,62 @@ impl App {
                 }
                 false
             }
+            "cosmetic" => {
+                if let Source::Tab(id) = from {
+                    self.cosmetic_reply(id, rest, None);
+                }
+                false
+            }
+            "cosmeticsweep" => {
+                if let Source::Tab(id) = from {
+                    self.on_cosmetic_sweep(id, rest);
+                }
+                false
+            }
+            "suggest" => {
+                match from {
+                    Source::Chrome => self.on_suggest_chrome(rest),
+                    Source::Tab(id) => self.reply_suggestions(Some(id), rest),
+                    Source::Panel => {}
+                }
+                false
+            }
+            "suggestsel" => {
+                if matches!(from, Source::Chrome) {
+                    self.on_suggest_sel(rest);
+                }
+                false
+            }
+            "suggesthide" => {
+                if matches!(from, Source::Chrome | Source::Panel) {
+                    self.suggest_open = false;
+                    self.sync_panel();
+                }
+                false
+            }
+            "panelclose" => {
+                if matches!(from, Source::Panel | Source::Chrome) {
+                    self.close_all_panels();
+                    self.layout();
+                    self.refresh_chrome();
+                    self.sync_panel();
+                    self.refocus_chrome();
+                }
+                false
+            }
+            "paneloutside" => {
+                // Mousedown anywhere in chrome (except the panel toggle
+                // buttons, filtered page-side) or in a page dismisses the
+                // floating panel. No refocus: the click's target keeps
+                // the keyboard focus it just took.
+                if matches!(from, Source::Chrome | Source::Tab(_)) && self.panel_kind().is_some() {
+                    self.close_all_panels();
+                    self.layout();
+                    self.refresh_chrome();
+                    self.sync_panel();
+                }
+                false
+            }
             "key" => match rest {
                 "newtab" => {
                     self.new_tab(false);
@@ -883,9 +1357,10 @@ impl App {
                 false
             }
             "go" => {
-                let allowed = matches!(from, Source::Chrome)
+                let allowed = matches!(from, Source::Chrome | Source::Panel)
                     || matches!(from, Source::Tab(id) if self.tab(id).is_some_and(|t| t.is_newtab || t.is_settings));
                 if allowed && !rest.trim().is_empty() {
+                    self.suggest_open = false;
                     if rest.trim() == "rustbrave://settings" {
                         self.open_settings_tab();
                     } else {
@@ -929,6 +1404,14 @@ impl App {
                 }
                 false
             }
+            "setsuggest" => {
+                let from_settings =
+                    matches!(from, Source::Tab(id) if self.tab(id).is_some_and(|t| t.is_settings));
+                if matches!(from, Source::Chrome) || from_settings {
+                    self.apply_suggest_setting(rest);
+                }
+                false
+            }
             "cleardata" => {
                 let from_settings =
                     matches!(from, Source::Tab(id) if self.tab(id).is_some_and(|t| t.is_settings));
@@ -938,7 +1421,7 @@ impl App {
                 false
             }
             _ => {
-                if !matches!(from, Source::Chrome) {
+                if !matches!(from, Source::Chrome | Source::Panel) {
                     return false;
                 }
                 match cmd {
@@ -986,8 +1469,12 @@ impl App {
                         self.downloads_open = false;
                         self.shields_open = false;
                         self.media_open = false;
+                        if self.history_open {
+                            self.ensure_panel_window();
+                        }
                         self.layout();
                         self.refresh_chrome();
+                        self.sync_panel();
                     }
                     "downloads" => {
                         self.downloads_open = !self.downloads_open;
@@ -995,9 +1482,11 @@ impl App {
                             self.history_open = false;
                             self.shields_open = false;
                             self.media_open = false;
+                            self.ensure_panel_window();
                         }
                         self.layout();
                         self.refresh_chrome();
+                        self.sync_panel();
                     }
                     "settings" => self.open_settings_tab(),
                     "engine" => {
@@ -1043,9 +1532,11 @@ impl App {
                         if self.shields_open {
                             self.media_open = false;
                             self.flush_block_total();
+                            self.ensure_panel_window();
                         }
                         self.layout();
                         self.refresh_chrome();
+                        self.sync_panel();
                     }
                     "shieldtoggle" => self.toggle_shields_active(),
                     "tabmute" => {
@@ -1057,9 +1548,11 @@ impl App {
                         self.media_open = !self.media_open;
                         if self.media_open {
                             self.shields_open = false;
+                            self.ensure_panel_window();
                         }
                         self.layout();
                         self.refresh_chrome();
+                        self.sync_panel();
                     }
                     "mediacmd" => self.media_command(rest),
                     _ => {}
@@ -1104,24 +1597,89 @@ impl App {
             (s.enabled, s.shields_off.clone())
         };
         let active = enabled && !shields_off.iter().any(|h| h == &host);
-        let selectors: Vec<String> = if active {
+        let css = if active {
             let eng = core::lock_engine(&self.adblock_engine);
-            let mut sels: Vec<String> = eng
-                .url_cosmetic_resources(url)
-                .hide_selectors
-                .into_iter()
-                .collect();
-            sels.sort();
-            sels.truncate(500);
-            sels
+            core::url_cosmetic(&eng, url).css
         } else {
-            Vec::new()
+            String::new()
         };
         let _ = view.evaluate_script(&format!(
-            "window.__rbAdblockActive={};if(window.__rbApplyCosmetic)window.__rbApplyCosmetic({});",
+            "window.__rbAdblockActive={};if(window.__rbApplyCosmeticCss)window.__rbApplyCosmeticCss({},{})",
             active,
-            js_json(&selectors)
+            js_json(&css),
+            js_json(&url)
         ));
+    }
+
+    /// Cosmetic reply path: the page asks for the stylesheet for its own
+    /// URL (`cosmetic` IPC) and, for the generic sweep, posts the
+    /// classes/ids present in its DOM (`cosmeticsweep` IPC). Replies are
+    /// tagged with the URL so a late answer cannot style a page the user
+    /// has already navigated away from (SPA). Gating mirrors
+    /// `apply_page_blocking`: master switch + per-site Shields.
+    fn cosmetic_reply(&mut self, id: u64, url: &str, sweep: Option<(Vec<String>, Vec<String>)>) {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let Some(view) = &tab.view else {
+            return;
+        };
+        let host = favicon::keyed_host(url);
+        let (enabled, shields_off) = {
+            let s = self.shared_block.lock().unwrap_or_else(|p| p.into_inner());
+            (s.enabled, s.shields_off.clone())
+        };
+        let active = enabled && !shields_off.iter().any(|h| h == &host);
+        let css = if active {
+            let eng = core::lock_engine(&self.adblock_engine);
+            let res = core::url_cosmetic(&eng, url);
+            match sweep {
+                Some((classes, ids)) if !res.generichide => {
+                    let generic = core::generic_cosmetic_css(&eng, &classes, &ids, &res.exceptions);
+                    let mut all = res.css;
+                    all.push_str(&generic);
+                    all
+                }
+                _ => res.css,
+            }
+        } else {
+            String::new()
+        };
+        let _ = view.evaluate_script(&format!(
+            "window.__rbAdblockActive={};if(window.__rbApplyCosmeticCss)window.__rbApplyCosmeticCss({},{})",
+            active,
+            js_json(&css),
+            js_json(&url)
+        ));
+    }
+
+    fn on_cosmetic_sweep(&mut self, id: u64, payload: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return;
+        };
+        let url = value
+            .get("u")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let names = |key: &str| -> Vec<String> {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .take(2048)
+                        .map(|s| s.chars().take(256).collect())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (classes, ids) = (names("c"), names("i"));
+        self.cosmetic_reply(id, &url, Some((classes, ids)));
     }
 
     fn on_page_blocks(&mut self, id: u64, rest: &str) {
@@ -1167,6 +1725,219 @@ impl App {
         let _ = settings.save_default();
         self.refresh_chrome();
         self.update_settings_pages();
+    }
+
+    fn apply_suggest_setting(&mut self, value: &str) {
+        let value = value.trim().to_lowercase();
+        if !matches!(value.as_str(), "on" | "off") {
+            return;
+        }
+        self.suggest_remote = value == "on";
+        let mut settings = Settings::load_default();
+        settings.suggest_remote = self.suggest_remote;
+        let _ = settings.save_default();
+        self.refresh_chrome();
+        self.update_settings_pages();
+    }
+
+    /// Local suggestions reply for the address bar (`None`) or a new-tab
+    /// search box (`Some(tab)`). The payload echoes the query so the page
+    /// can drop stale answers.
+    fn reply_suggestions(&self, tab: Option<u64>, query: &str) {
+        let view = match tab {
+            Some(id) => self.tab(id).and_then(|t| t.view.as_ref()),
+            None => self.chrome.as_ref(),
+        };
+        let Some(view) = view else {
+            return;
+        };
+        let items: Vec<serde_json::Value> =
+            core::suggestions(&self.store.bookmarks, &self.store.history, query, 8)
+                .iter()
+                .map(|s| serde_json::json!({"t": s.title, "u": s.url, "k": s.kind.as_str()}))
+                .collect();
+        let remote = self.suggest_remote && self.settings_engine != core::SearchEngine::Brave;
+        let payload = serde_json::json!({
+            "for": query,
+            "items": items,
+            "remote": remote,
+            "engine": self.settings_engine.as_str(),
+        });
+        let _ = view.evaluate_script(&format!(
+            "window.rbSuggest&&rbSuggest({});",
+            js_json(&payload)
+        ));
+        if remote {
+            self.spawn_remote_fetch(tab, query);
+        }
+    }
+
+    fn suggest_phys_rect(
+        &self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        items: usize,
+    ) -> Option<(i32, i32, u32, u32)> {
+        let win = self.window.as_ref()?;
+        let origin = win.inner_position().ok()?;
+        let s = self.scale;
+        let row_h = (items as f64 * 36.0 + 12.0).clamp(48.0, 330.0);
+        Some((
+            (f64::from(origin.x) + x * s).round() as i32,
+            (f64::from(origin.y) + (y + h + 6.0) * s).round() as i32,
+            (w * s).round() as u32,
+            (row_h * s).round() as u32,
+        ))
+    }
+
+    fn on_suggest_chrome(&mut self, payload: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return;
+        };
+        let q = value
+            .get("q")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let num = |k: &str| value.get(k).and_then(serde_json::Value::as_f64);
+        let rect = match (num("x"), num("y"), num("w"), num("h")) {
+            (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+            _ => None,
+        };
+        self.reply_suggestions_chrome(&q, rect);
+    }
+
+    /// Address-bar suggestions render in the popup webview (the chrome
+    /// webview is only as tall as the toolbar, so an in-chrome dropdown
+    /// would be clipped). Chrome JS still owns keyboard state and the
+    /// remote fetch; it receives the same payload via `rbSuggestState`.
+    fn reply_suggestions_chrome(&mut self, query: &str, rect: Option<(f64, f64, f64, f64)>) {
+        self.ensure_panel_window();
+        self.close_all_panels();
+        let items = core::suggestions(&self.store.bookmarks, &self.store.history, query, 8);
+        self.suggest_items = items.len();
+        let remote = self.suggest_remote && self.settings_engine != core::SearchEngine::Brave;
+        self.suggest_open = !items.is_empty() || remote;
+        if let Some((x, y, w, h)) = rect {
+            self.suggest_rect = self.suggest_phys_rect(x, y, w, h, self.suggest_items);
+        }
+        let item_objs: Vec<serde_json::Value> = items
+            .iter()
+            .map(|s| serde_json::json!({"t": s.title, "u": s.url, "k": s.kind.as_str()}))
+            .collect();
+        let panel_payload = serde_json::json!({"for": query, "items": item_objs});
+        self.suggest_payload = Some(js_json(&panel_payload));
+        if let Some(view) = &self.panel_view {
+            let _ = view.evaluate_script(&format!(
+                "window.rbSugShow&&rbSugShow({});",
+                js_json(&panel_payload)
+            ));
+        }
+        if let Some(chrome) = &self.chrome {
+            let payload = serde_json::json!({
+                "for": query,
+                "items": item_objs,
+                "remote": remote,
+                "engine": self.settings_engine.as_str(),
+            });
+            let _ = chrome.evaluate_script(&format!(
+                "window.rbSuggestState&&rbSuggestState({});",
+                js_json(&payload)
+            ));
+        }
+        self.suggest_query = query.to_string();
+        if remote {
+            self.spawn_remote_fetch(None, query);
+        }
+        self.sync_panel();
+    }
+
+    fn on_suggest_sel(&mut self, payload: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return;
+        };
+        let sel = value
+            .get("sel")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        let num = |k: &str| value.get(k).and_then(serde_json::Value::as_f64);
+        if let (Some(x), Some(y), Some(w), Some(h)) = (num("x"), num("y"), num("w"), num("h")) {
+            self.suggest_rect = self.suggest_phys_rect(x, y, w, h, self.suggest_items);
+        }
+        if let Some(view) = &self.panel_view {
+            let _ = view.evaluate_script(&format!("window.rbSugSel&&rbSugSel({sel});"));
+        }
+        self.sync_panel();
+    }
+
+    /// Fetch opt-in remote completions off the UI thread; the result
+    /// returns as `UserEvent::RemoteSuggestions`.
+    fn spawn_remote_fetch(&self, tab: Option<u64>, query: &str) {
+        let proxy = self.proxy.clone();
+        let query_owned = query.to_string();
+        std::thread::spawn(move || {
+            let items = fetch_remote_suggestions(&query_owned);
+            let _ = proxy.send_event(UserEvent::RemoteSuggestions {
+                tab,
+                query: query_owned,
+                items,
+            });
+        });
+    }
+
+    /// Apply opt-in remote completions fetched in Rust. Texts become
+    /// search URLs here so pages never decide navigation targets.
+    /// Address-bar replies whose query no longer matches the current
+    /// box text are dropped as stale.
+    fn apply_remote_suggestions(&mut self, tab: Option<u64>, query: &str, texts: Vec<String>) {
+        if !self.suggest_remote {
+            return;
+        }
+        if tab.is_none() && query != self.suggest_query {
+            return;
+        }
+        let items: Vec<serde_json::Value> = texts
+            .iter()
+            .take(8)
+            .map(|t| {
+                serde_json::json!({
+                    "t": t.chars().take(200).collect::<String>(),
+                    "u": core::search_url(self.settings_engine, t),
+                    "k": "search",
+                })
+            })
+            .collect();
+        let out = serde_json::json!({"for": query, "items": items.clone()});
+        match tab {
+            Some(id) => {
+                if let Some(view) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                    let _ = view.evaluate_script(&format!(
+                        "window.rbSuggestRemote&&rbSuggestRemote({});",
+                        js_json(&out)
+                    ));
+                }
+            }
+            None => {
+                // Address-bar remote items render in the popup dropdown.
+                self.suggest_items += items.len();
+                if let Some(rect) = &mut self.suggest_rect {
+                    let h_log = (self.suggest_items as f64 * 36.0 + 12.0).clamp(48.0, 330.0);
+                    rect.3 = (h_log * self.scale).round() as u32;
+                }
+                if let Some(view) = &self.panel_view {
+                    let _ = view.evaluate_script(&format!(
+                        "window.rbSugRemote&&rbSugRemote({});",
+                        js_json(&out)
+                    ));
+                }
+                if self.suggest_items == 0 {
+                    self.suggest_open = false;
+                }
+                self.sync_panel();
+            }
+        }
     }
 
     fn set_shields_down(&self, host: &str, down: bool) {
@@ -1555,6 +2326,7 @@ impl App {
                 if loading { "true" } else { "false" }
             ),
         ];
+        let mut panel_scripts: Vec<String> = Vec::new();
         if self.history_open {
             let bookmarks: Vec<serde_json::Value> = self
                 .store
@@ -1572,9 +2344,9 @@ impl App {
                 .map(|h| serde_json::json!({"t": h.title, "u": h.url}))
                 .collect();
             let payload = serde_json::json!({"bookmarks": bookmarks, "history": history});
-            scripts.push(format!("window.rbHistory({});", js_json(&payload)));
+            panel_scripts.push(format!("window.rbHistory({});", js_json(&payload)));
         } else {
-            scripts.push("window.rbHistoryHide();".to_string());
+            panel_scripts.push("window.rbHistoryHide();".to_string());
         }
         if self.downloads_open {
             let items: Vec<serde_json::Value> = self
@@ -1601,9 +2373,9 @@ impl App {
                     })
                 })
                 .collect();
-            scripts.push(format!("window.rbDownloads({});", js_json(&items)));
+            panel_scripts.push(format!("window.rbDownloads({});", js_json(&items)));
         } else {
-            scripts.push("window.rbDownloadsHide();".to_string());
+            panel_scripts.push("window.rbDownloadsHide();".to_string());
         }
         let shield_state = self.shields_payload();
         scripts.push(format!(
@@ -1611,15 +2383,30 @@ impl App {
             js_json(&shield_state)
         ));
         if self.shields_open {
-            scripts.push(format!("window.rbShields({});", js_json(&shield_state)));
+            panel_scripts.push(format!("window.rbShields({});", js_json(&shield_state)));
         } else {
-            scripts.push("window.rbShieldsHide();".to_string());
+            panel_scripts.push("window.rbShieldsHide();".to_string());
         }
+        let media_payload = self.media_payload();
         scripts.push(format!(
-            "window.rbMedia({});",
-            js_json(&self.media_payload())
+            "window.rbMediaBtn&&rbMediaBtn({});",
+            js_json(&media_payload)
         ));
+        panel_scripts.push(format!("window.rbMedia({});", js_json(&media_payload)));
         let result = chrome.evaluate_script(&scripts.join("\n"));
+        if !panel_scripts.is_empty() {
+            // Panels render in the popup webview when it exists; in the
+            // no-popup fallback they render in chrome as before.
+            let joined = panel_scripts.join("\n");
+            match &self.panel_view {
+                Some(view) => {
+                    let _ = view.evaluate_script(&joined);
+                }
+                None => {
+                    let _ = chrome.evaluate_script(&joined);
+                }
+            }
+        }
         self.log(&format!("refresh_chrome eval -> {result:?}"));
         if self.debug {
             probe_viewport(chrome, "chrome");
@@ -1683,6 +2470,79 @@ fn open_folder_select(path: &Path) {
     let _ = Command::new("explorer")
         .arg(format!("/select,{}", path.display()))
         .spawn();
+}
+
+/// Minimal plain-HTTP fetch for the opt-in autocomplete endpoint. The
+/// browser carries no TLS client and the endpoint answers over HTTP;
+/// bounded size and timeouts, empty vec on any failure.
+fn fetch_remote_suggestions(query: &str) -> Vec<String> {
+    use std::io::{Read, Write};
+    let url = core::suggest_remote_url(query);
+    let Some(path) = url.strip_prefix("http://suggestqueries.google.com") else {
+        return Vec::new();
+    };
+    let Ok(mut stream) = std::net::TcpStream::connect("suggestqueries.google.com:80") else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: suggestqueries.google.com\r\nConnection: close\r\nUser-Agent: RustBrave\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => return Vec::new(),
+        }
+    }
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Vec::new();
+    };
+    let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
+    if !head.starts_with("http/1.1 200") && !head.starts_with("http/1.0 200") {
+        return Vec::new();
+    }
+    let body = &raw[sep + 4..];
+    let text = if head.contains("transfer-encoding: chunked") {
+        String::from_utf8_lossy(&dechunk(body)).into_owned()
+    } else {
+        String::from_utf8_lossy(body).into_owned()
+    };
+    core::parse_suggest_response(&text, 8)
+}
+
+fn dechunk(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_text = String::from_utf8_lossy(&rest[..nl]);
+        let size_part = size_text.trim().split(';').next().unwrap_or("0");
+        let Ok(size) = usize::from_str_radix(size_part, 16) else {
+            return out;
+        };
+        if size == 0 {
+            return out;
+        }
+        let start = nl + 2;
+        let end = (start + size).min(rest.len());
+        out.extend_from_slice(&rest[start..end]);
+        if end >= rest.len() {
+            return out;
+        }
+        rest = &rest[(end + 2).min(rest.len())..];
+    }
+    out
 }
 
 fn start_filter_proxy(
@@ -1976,6 +2836,7 @@ fn settings_payload(app: &App) -> serde_json::Value {
         "exe": format_size(exe_bytes),
         "blocker_on": blocker_on,
         "blocked_total": blocked_total,
+        "suggest_remote": app.suggest_remote,
     })
 }
 
@@ -2035,7 +2896,7 @@ fn ext_mime(ext: &str) -> &'static str {
 
 const PAGE_SCRIPT: &str = r###"try{
 var rbEmpty=0,rbFavDone='',rbThemeName='light';
-window.rbSetTheme=function(n){rbThemeName=n;var ov=document.getElementById('rb-error');if(ov){ov.style.background=(n==='dark')?'#202124':'#ffffff';ov.style.color=(n==='dark')?'#e8eaed':'#202124';}};
+window.rbSetTheme=function(n){rbThemeName=n;var ov=document.getElementById('rb-error');if(ov){ov.style.background=(n==='dark')?'#171410':'#fffdf8';ov.style.color=(n==='dark')?'#f2ead9':'#201a15';}};
 function rbFavExtract(){try{
 if(!(location.href.indexOf('http')===0)||window.__rbNoFav)return;
 var l=document.querySelector('link[rel~="icon"]');var u=l&&l.href||location.origin+'/favicon.ico';
@@ -2047,9 +2908,10 @@ var f=new FileReader();f.onload=function(){try{if(f.result&&f.result.length<7000
 setInterval(function(){try{
 var loc=location.href||'';
 window.ipc.postMessage('page\t'+JSON.stringify({u:loc,t:document.title||''}));
+rbCosmeticRequest();if(document.readyState==='complete'&&loc!==rbCosInitFor){rbCosInitFor=loc;rbCosmeticSweep();}
 if(document.readyState==='complete'&&loc!==rbFavDone){rbFavDone=loc;window.__rbNoFav=false;rbFavExtract();}
 var ov=document.getElementById('rb-error');
-if(loc.indexOf('http')===0&&document.body&&document.body.children.length===0){rbEmpty++;if(rbEmpty>=6&&!ov){var dark=(rbThemeName==='dark');var d=document.createElement('div');d.id='rb-error';d.style.cssText='position:fixed;inset:0;background:'+(dark?'#202124':'#ffffff')+';color:'+(dark?'#e8eaed':'#202124')+';font-family:Segoe UI,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2147483647;text-align:center;padding:24px';var h=document.createElement('h2');h.textContent='Cannot reach this page';d.appendChild(h);var p=document.createElement('p');p.textContent=loc;d.appendChild(p);var b=document.createElement('button');b.textContent='Retry';b.style.cssText='padding:10px 22px;border-radius:20px;border:none;background:#1a73e8;color:#ffffff;font-size:15px;cursor:pointer';b.onclick=function(){location.reload();};d.appendChild(b);document.body.appendChild(d);}}else{rbEmpty=0;if(ov)ov.remove();}
+if(loc.indexOf('http')===0&&document.body&&document.body.children.length===0){rbEmpty++;if(rbEmpty>=6&&!ov){var dark=(rbThemeName==='dark');var d=document.createElement('div');d.id='rb-error';d.style.cssText='position:fixed;inset:0;background:'+(dark?'#171410':'#fffdf8')+';color:'+(dark?'#f2ead9':'#201a15')+';font-family:Segoe UI,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2147483647;text-align:center;padding:24px';var h=document.createElement('h2');h.textContent='Cannot reach this page';d.appendChild(h);var p=document.createElement('p');p.textContent=loc;d.appendChild(p);var b=document.createElement('button');b.textContent='Retry';b.style.cssText='padding:10px 22px;border-radius:20px;border:none;background:'+(dark?'#ff8a3d':'#c14e08')+';color:'+(dark?'#2a1503':'#ffffff')+';font-size:15px;cursor:pointer';b.onclick=function(){location.reload();};d.appendChild(b);document.body.appendChild(d);}}else{rbEmpty=0;if(ov)ov.remove();}
 }catch(e){}},700);
 window.addEventListener('keydown',function(e){try{if(!e.ctrlKey||e.altKey)return;var k=(e.key||'').toLowerCase();var m=null;if(k==='t')m='newtab';else if(k==='w')m='closetab';else if(k==='l')m='focusaddr';else if(k==='f')m='find';else if(k==='n'&&e.shiftKey)m='incognito';else if(k==='tab')m=e.shiftKey?'cycleprev':'cyclenext';if(m){e.preventDefault();window.ipc.postMessage('key\t'+m);}}catch(err){}});
 var rbMediaLast='';function rbMediaScan(){try{
@@ -2059,6 +2921,7 @@ var title='';try{var md=window.navigator&&navigator.mediaSession&&navigator.medi
 var s=JSON.stringify({p:playing?1:0,m:muted?1:0,v:vol,t:title});
 if(s!==rbMediaLast){rbMediaLast=s;window.ipc.postMessage('media\t'+s);}
 }catch(e){}}
+document.addEventListener('mousedown',function(){try{window.ipc.postMessage('paneloutside');}catch(e){}},true);
 try{var rbMo=new MutationObserver(function(){rbMediaScan();});var rbObs=function(){try{rbMo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}};if(document.documentElement)rbObs();else document.addEventListener('DOMContentLoaded',rbObs);}catch(e){}
 ['play','pause','volumechange','ended'].forEach(function(n){document.addEventListener(n,function(){rbMediaScan();},true);});
 setInterval(rbMediaScan,1000);
@@ -2066,13 +2929,28 @@ var rbBlocked=0,rbSeen={};
 function rbCount(u){try{var now=Date.now();if(rbSeen[u]&&now-rbSeen[u]<3000)return;rbSeen[u]=now;rbBlocked++;window.ipc.postMessage('pageblocks\t'+rbBlocked);}catch(e){}}
 try{var rbPo=new PerformanceObserver(function(list){try{list.getEntries().forEach(function(en){if(en.transferSize===0&&en.decodedBodySize===0&&en.duration>0&&en.name.indexOf('http')===0){try{if(new URL(en.name).host!==location.host)rbCount(en.name);}catch(x){}}});}catch(e){}});rbPo.observe({type:'resource',buffered:true});}catch(e){}
 document.addEventListener('error',function(ev){try{var t=ev.target;if(t&&(t.tagName==='IMG'||t.tagName==='SCRIPT'||t.tagName==='LINK')){var u=t.src||t.href||'';if(u.indexOf('http')===0&&new URL(u).host!==location.host)rbCount(u);}}catch(e){}},true);
-window.__rbApplyCosmetic=function(sels){try{
+window.__rbApplyCosmeticCss=function(css,forUrl){try{
+if(forUrl&&location.href!==forUrl)return;
 var st=document.getElementById('rb-cosmetic');
-if(!sels||!sels.length){if(st)st.remove();return;}
-var css=sels.join(',')+'{display:none!important}';
-var apply=function(){try{var el=document.getElementById('rb-cosmetic');if(!el){el=document.createElement('style');el.id='rb-cosmetic';(document.head||document.documentElement).appendChild(el);}el.textContent=css;}catch(e){}};
+if(!css){if(st)st.remove();return;}
+var apply=function(){try{var el=document.getElementById('rb-cosmetic');if(!el){el=document.createElement('style');el.id='rb-cosmetic';(document.head||document.documentElement).appendChild(el);}if(el.textContent!==css)el.textContent=css;}catch(e){}};
 if(document.head)apply();else{var rbCo=new MutationObserver(function(){if(document.head){rbCo.disconnect();apply();}});try{rbCo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}document.addEventListener('DOMContentLoaded',function(){apply();},{once:true});}
 }catch(e){}};
+var rbCosUrl='',rbCosInitFor='',rbSweepKey='',rbSweepTimer=0;
+function rbCosmeticRequest(){try{var loc=location.href||'';if(loc.indexOf('http')!==0||loc===rbCosUrl)return;rbCosUrl=loc;rbSweepKey='';window.ipc.postMessage('cosmetic\t'+loc);}catch(e){}}
+function rbCosmeticSweep(){try{
+var loc=location.href||'';if(loc.indexOf('http')!==0||window.__rbAdblockActive===false||document.readyState!=='complete')return;
+var els=document.querySelectorAll('*');if(!els.length)return;
+var cs={},is2={},n=0;
+for(var i=0;i<els.length&&n<6000;i++){var e=els[i];n++;try{if(e.className&&typeof e.className==='string'){var parts=e.className.split(/\s+/);for(var j=0;j<parts.length;j++){if(parts[j])cs[parts[j]]=1;}}}catch(x){}try{if(e.id)is2[e.id]=1;}catch(x){}}
+var c=Object.keys(cs).slice(0,2048),d=Object.keys(is2).slice(0,2048);
+var key=loc+'\n'+c.join(' ')+'\n'+d.join(' ');
+if(key===rbSweepKey)return;rbSweepKey=key;
+window.ipc.postMessage('cosmeticsweep\t'+JSON.stringify({u:loc,c:c,i:d}));
+}catch(e){}}
+function rbCosmeticSweepSoon(){try{if(rbSweepTimer)clearTimeout(rbSweepTimer);rbSweepTimer=setTimeout(rbCosmeticSweep,600);}catch(e){}}
+try{var rbCosMo=new MutationObserver(function(){rbCosmeticSweepSoon();});var rbCosObs=function(){try{rbCosMo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}};if(document.documentElement)rbCosObs();else document.addEventListener('DOMContentLoaded',rbCosObs,{once:true});}catch(e){}
+rbCosmeticRequest();
 try{if(/(^|\.)youtube\.com$/.test(location.hostname)){
 try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,get:function(){return this.__rbYtResp;},set:function(v){try{if(v&&v.adPlacements){delete v.adPlacements;}}catch(e){}this.__rbYtResp=v;}});}catch(e){}
 var rbOrigFetch=window.fetch;
@@ -2089,20 +2967,34 @@ var rbWheelAcc=0,rbWheelTimer=0;
 document.addEventListener('wheel',function(e){try{if(!e.ctrlKey)return;e.preventDefault();rbWheelAcc+=e.deltaY;if(rbWheelTimer)clearTimeout(rbWheelTimer);rbWheelTimer=setTimeout(function(){var a=rbWheelAcc;rbWheelAcc=0;if(a<=-40)window.ipc.postMessage('key\tzoomin');else if(a>=40)window.ipc.postMessage('key\tzoomout');},120);}catch(x){}},{capture:true,passive:false});
 }catch(e){}"###;
 
-const NEWTAB_CSS: &str = r###"<style>:root{--nt-bg:#f8f9fa;--nt-fg:#202124;--nt-dim:#5f6368;--nt-border:#dadce0;--nt-hover:#e8f0fe;--nt-card:#ffffff;--nt-accent:#1a73e8;--nt-accent-h:#1765cc;--nt-accent-a:#1557b0;--nt-focus:#1a73e8}html[data-theme="dark"]{--nt-bg:#202124;--nt-fg:#e8eaed;--nt-dim:#9aa0a6;--nt-border:#3c4043;--nt-hover:#28303c;--nt-card:#292a2d;--nt-accent:#8ab4f8;--nt-accent-h:#aecbfa;--nt-accent-a:#8ab4f8;--nt-focus:#8ab4f8}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:var(--nt-bg);color:var(--nt-fg);display:flex;flex-direction:column;align-items:center;padding-top:15vh;transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:46px;font-weight:600;margin:0 0 4px}.sub{color:var(--nt-dim);margin-bottom:28px}form{display:flex;width:min(640px,84vw)}input{flex:1;height:48px;border-radius:24px;border:1px solid var(--nt-border);padding:0 20px;font-size:16px;font-family:inherit;outline:none;background:transparent;color:var(--nt-fg);transition:border-color .12s ease-out,box-shadow .12s ease-out,background-color .12s ease-out}input:focus{border-color:var(--nt-focus);background:var(--nt-card);box-shadow:0 1px 6px rgba(32,33,36,.18)}button.go{margin-left:10px;height:48px;padding:0 22px;border-radius:24px;border:none;background:var(--nt-accent);color:#ffffff;font-size:15px;cursor:pointer;transition:background-color .12s ease-out,transform .15s ease-out}button.go:hover{background:var(--nt-accent-h)}button.go:active{background:var(--nt-accent-a);transform:scale(.96)}#marks{margin-top:34px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;width:min(760px,90vw)}.mark{border:1px solid var(--nt-border);background:var(--nt-card);border-radius:18px;padding:8px 16px;font-size:13px;cursor:pointer;color:var(--nt-fg);transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out;animation:markIn .22s ease-out both}.mark:hover{background:var(--nt-hover)}.mark:active{transform:scale(.96)}.mark:focus-visible,button.go:focus-visible,input:focus-visible{outline:2px solid var(--nt-focus);outline-offset:2px}@keyframes markIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.logo{width:112px;height:112px;object-fit:contain;margin-bottom:2px;animation:markIn .22s ease-out both}@media (prefers-reduced-motion: reduce){button.go:active,.mark:active{transform:none}.mark,.logo{animation:none}}</style>"###;
+const NEWTAB_CSS: &str = r###"<style>:root{--nt-bg:#f6f2ea;--nt-fg:#201a15;--nt-dim:#6b6259;--nt-border:#e3dccd;--nt-hover:#f3eee3;--nt-card:#fffdf8;--nt-accent:#c14e08;--nt-accent-h:#a03f06;--nt-accent-a:#8a3605;--nt-accent-fg:#ffffff;--nt-focus:#c14e08}html[data-theme="dark"]{--nt-bg:#16130f;--nt-fg:#f2ead9;--nt-dim:#b3a893;--nt-border:#3d362c;--nt-hover:#2e2822;--nt-card:#262019;--nt-accent:#ff8a3d;--nt-accent-h:#ffa05e;--nt-accent-a:#ff8a3d;--nt-accent-fg:#2a1503;--nt-focus:#ff8a3d}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:var(--nt-bg);color:var(--nt-fg);display:flex;flex-direction:column;align-items:center;padding-top:15vh;transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:46px;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}.sub{color:var(--nt-dim);margin-bottom:28px}form{position:relative;display:flex;width:min(640px,84vw)}input{flex:1;height:48px;border-radius:24px;border:1px solid var(--nt-border);padding:0 20px;font-size:16px;font-family:inherit;outline:none;background:transparent;color:var(--nt-fg);transition:border-color .12s ease-out,box-shadow .12s ease-out,background-color .12s ease-out}input:focus{border-color:var(--nt-focus);background:var(--nt-card);box-shadow:0 1px 6px rgba(32,33,36,.18)}button.go{margin-left:10px;height:48px;padding:0 22px;border-radius:24px;border:none;background:var(--nt-accent);color:var(--nt-accent-fg);font-size:15px;cursor:pointer;transition:background-color .12s ease-out,transform .15s ease-out}button.go:hover{background:var(--nt-accent-h)}button.go:active{background:var(--nt-accent-a);transform:scale(.96)}#marks{margin-top:34px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;width:min(760px,90vw)}.mark{border:1px solid var(--nt-border);background:var(--nt-card);box-shadow:0 1px 3px rgba(58,42,20,.08);border-radius:18px;padding:8px 16px;font-size:13px;cursor:pointer;color:var(--nt-fg);transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out;animation:markIn .22s ease-out both}.mark:hover{background:var(--nt-hover)}.mark:active{transform:scale(.96)}.mark:focus-visible,button.go:focus-visible,input:focus-visible{outline:2px solid var(--nt-focus);outline-offset:2px}@keyframes markIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.logo{width:112px;height:112px;object-fit:contain;margin-bottom:2px;animation:markIn .22s ease-out both}#suggest{position:absolute;left:0;right:0;top:calc(100% + 8px);background:var(--nt-card);border:1px solid var(--nt-border);border-radius:14px;box-shadow:0 12px 32px rgba(58,42,20,.16);padding:6px;z-index:20;max-height:330px;overflow-y:auto;box-sizing:border-box;text-align:left}
+.sugg{display:flex;align-items:center;gap:10px;width:100%;border:none;background:transparent;padding:7px 9px;border-radius:9px;cursor:pointer;font-size:13px;color:var(--nt-fg);font-family:inherit;text-align:left}
+.sugg:hover{background:var(--nt-hover)}
+.sugg.sel{background:var(--nt-hover)}
+.sugg .sgt{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sugg .sgu{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--nt-dim)}
+@media (prefers-reduced-motion: reduce){button.go:active,.mark:active{transform:none}.mark,.logo{animation:none}}</style>"###;
 
-const NEWTAB_BODY: &str = r###"<h1>RustBrave</h1><div class="sub">Fastest, lightest - private by default.</div><form id="f"><input id="q" placeholder="Search Google or enter a URL" autocomplete="off"><button class="go" type="submit">Search</button></form><div id="marks"></div>"###;
+const NEWTAB_BODY: &str = r###"<h1>RustBrave</h1><div class="sub">Fastest, lightest - private by default.</div><form id="f"><input id="q" placeholder="Search Google or enter a URL" autocomplete="off" role="searchbox" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button class="go" type="submit">Search</button><div id="suggest" role="listbox" aria-label="Suggestions" hidden></div></form><div id="marks"></div>"###;
 
 const NEWTAB_TAIL: &str = r###";function rbIpc(m){try{window.ipc.postMessage(m);}catch(e){}}
-document.getElementById('f').onsubmit=function(e){e.preventDefault();rbIpc('go\t'+document.getElementById('q').value);};
+var q=document.getElementById('q'),sugBox=document.getElementById('suggest'),sugItems=[],sugSel=-1,sugTimer=0;
+function rbSugRender(){sugBox.innerHTML='';sugItems.forEach(function(it,i){var b=document.createElement('button');b.type='button';b.className='sugg'+(i===sugSel?' sel':'');b.id='sugopt'+i;b.setAttribute('role','option');b.setAttribute('aria-selected',i===sugSel?'true':'false');var t=document.createElement('span');t.className='sgt';t.textContent=it.t||it.u;b.appendChild(t);var u=document.createElement('span');u.className='sgu';u.textContent=it.u;b.appendChild(u);b.addEventListener('mousedown',function(e){e.preventDefault();rbIpc('go\t'+it.u);rbSugHide();});sugBox.appendChild(b);});sugBox.hidden=!sugItems.length;q.setAttribute('aria-expanded',sugItems.length?'true':'false');if(sugSel>=0)q.setAttribute('aria-activedescendant','sugopt'+sugSel);else q.removeAttribute('aria-activedescendant');}
+function rbSugHide(){sugBox.hidden=true;sugSel=-1;q.setAttribute('aria-expanded','false');q.removeAttribute('aria-activedescendant');}
+window.rbSuggest=function(d){if(!d||d.for!==q.value)return;sugItems=d.items||[];sugSel=-1;rbSugRender();};
+window.rbSuggestRemote=function(d){if(!d||d.for!==q.value)return;(d.items||[]).forEach(function(it){if(!sugItems.some(function(x){return x.u===it.u;}))sugItems.push(it);});if(sugItems.length>8)sugItems=sugItems.slice(0,8);rbSugRender();};
+q.addEventListener('input',function(){clearTimeout(sugTimer);var v=q.value;sugTimer=setTimeout(function(){if(q.value!==v)return;if(!v.trim()){rbSugHide();return;}rbIpc('suggest\t'+v);},120);});
+q.addEventListener('blur',function(){setTimeout(rbSugHide,150);});
+q.addEventListener('keydown',function(e){if(e.key==='ArrowDown'&&sugItems.length){e.preventDefault();sugSel=(sugSel+1)%sugItems.length;rbSugRender();}else if(e.key==='ArrowUp'&&sugItems.length){e.preventDefault();sugSel=(sugSel<=0?sugItems.length-1:sugSel-1);rbSugRender();}else if(e.key==='Escape'){rbSugHide();}});
+document.getElementById('f').onsubmit=function(e){e.preventDefault();var v=q.value;if(sugSel>=0&&sugItems[sugSel])v=sugItems[sugSel].u;rbIpc('go\t'+v);rbSugHide();};
 (function(){var c=document.getElementById('marks');B.forEach(function(b,i){var btn=document.createElement('button');btn.className='mark';btn.textContent=b.t||b.u;btn.style.animationDelay=(i*30)+'ms';btn.onclick=function(){rbIpc('go\t'+b.u);};c.appendChild(btn);});})();
 </script></body></html>"###;
 
-const SETTINGS_CSS: &str = r###"<style>:root{--s-bg:#f8f9fa;--s-fg:#202124;--s-dim:#5f6368;--s-border:#dadce0;--s-card:#ffffff;--s-hover:#f1f3f4;--s-accent:#1a73e8;--s-accent-soft:#e8f0fe;--s-danger:#c5221f}html[data-theme="dark"]{--s-bg:#202124;--s-fg:#e8eaed;--s-dim:#9aa0a6;--s-border:#3c4043;--s-card:#292a2d;--s-hover:#3c4043;--s-accent:#8ab4f8;--s-accent-soft:#28303c;--s-danger:#f28b82}body{margin:0;padding:32px 6vw 48px;font-family:'Segoe UI',system-ui,sans-serif;background:var(--s-bg);color:var(--s-fg);transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:30px;font-weight:600;margin:0 0 6px}.lead{color:var(--s-dim);font-size:14px;margin:0 0 26px}section{background:var(--s-card);border:1px solid var(--s-border);border-radius:12px;padding:18px 22px;margin-bottom:16px;max-width:860px;animation:secIn .24s ease-out both}section:nth-of-type(2){animation-delay:40ms}section:nth-of-type(3){animation-delay:80ms}section:nth-of-type(4){animation-delay:120ms}section:nth-of-type(5){animation-delay:160ms}h2{font-size:14px;font-weight:600;margin:0 0 12px;color:var(--s-fg)}.opt{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--s-border);background:transparent;color:var(--s-fg);border-radius:18px;padding:8px 18px;font-size:13px;cursor:pointer;margin:0 10px 8px 0;transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out}.opt:hover{background:var(--s-hover)}.opt:active{transform:scale(.97)}.opt.on{border-color:var(--s-accent);color:var(--s-accent);background:var(--s-accent-soft);font-weight:600}.opt:focus-visible{outline:2px solid var(--s-accent);outline-offset:2px}.note{color:var(--s-dim);font-size:13px;margin:8px 0 0;line-height:1.5}.lrow{display:flex;gap:12px;font-size:13px;padding:5px 2px;border-bottom:1px solid var(--s-border)}.lrow:last-child{border-bottom:none}.lname{font-weight:600}.lstat{color:var(--s-dim)}.kv{font-size:13px;color:var(--s-dim);margin:4px 0}.kv b{color:var(--s-fg);font-weight:600}@keyframes secIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}.slogo{width:72px;height:72px;object-fit:contain;display:block;margin-bottom:12px}@media (prefers-reduced-motion: reduce){section{animation:none}.opt:active{transform:none}}</style>"###;
+const SETTINGS_CSS: &str = r###"<style>:root{--s-bg:#f6f2ea;--s-fg:#201a15;--s-dim:#6b6259;--s-border:#e3dccd;--s-card:#fffdf8;--s-hover:#f3eee3;--s-accent:#b0450a;--s-accent-soft:#fbe9d9;--s-danger:#b3261e}html[data-theme="dark"]{--s-bg:#16130f;--s-fg:#f2ead9;--s-dim:#b3a893;--s-border:#3d362c;--s-card:#211c17;--s-hover:#2e2822;--s-accent:#ff8a3d;--s-accent-soft:#3a2a1c;--s-danger:#f28b82}body{margin:0;padding:32px 6vw 48px;font-family:'Segoe UI',system-ui,sans-serif;background:var(--s-bg);color:var(--s-fg);transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:30px;font-weight:600;margin:0 0 6px}.lead{color:var(--s-dim);font-size:14px;margin:0 0 26px}section{background:var(--s-card);border:1px solid var(--s-border);border-radius:12px;box-shadow:0 1px 3px rgba(58,42,20,.07);padding:18px 22px;margin-bottom:16px;max-width:860px;animation:secIn .24s ease-out both}section:nth-of-type(2){animation-delay:40ms}section:nth-of-type(3){animation-delay:80ms}section:nth-of-type(4){animation-delay:120ms}section:nth-of-type(5){animation-delay:160ms}h2{font-size:14px;font-weight:600;margin:0 0 12px;color:var(--s-fg)}.opt{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--s-border);background:transparent;color:var(--s-fg);border-radius:18px;padding:8px 18px;font-size:13px;cursor:pointer;margin:0 10px 8px 0;transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out}.opt:hover{background:var(--s-hover)}.opt:active{transform:scale(.97)}.opt.on{border-color:var(--s-accent);color:var(--s-accent);background:var(--s-accent-soft);font-weight:600}.opt:focus-visible{outline:2px solid var(--s-accent);outline-offset:2px}.note{color:var(--s-dim);font-size:13px;margin:8px 0 0;line-height:1.5}.lrow{display:flex;gap:12px;font-size:13px;padding:5px 2px;border-bottom:1px solid var(--s-border)}.lrow:last-child{border-bottom:none}.lname{font-weight:600}.lstat{color:var(--s-dim)}.kv{font-size:13px;color:var(--s-dim);margin:4px 0}.kv b{color:var(--s-fg);font-weight:600}@keyframes secIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}.slogo{width:72px;height:72px;object-fit:contain;display:block;margin-bottom:12px}@media (prefers-reduced-motion: reduce){section{animation:none}.opt:active{transform:none}}</style>"###;
 
 const SETTINGS_BODY: &str = r###"<h1>Settings</h1><p class="lead">RustBrave preferences - saved locally, applied immediately.</p>
 <section><h2>Appearance</h2><div id="themes"></div></section>
-<section><h2>Search engine</h2><div id="engines"></div></section>
+<section><h2>Search engine</h2><div id="engines"></div><div id="suggestrow"></div><p class="note">Remote suggestions send the text you type in the address bar to Google's autocomplete endpoint (suggestqueries.google.com) over HTTP and show its completions. Requires the Google or DuckDuckGo search engine. Off by default - nothing is sent while off. Suggestions from your own history and bookmarks always work offline.</p></section>
 <section><h2>Privacy</h2><div class="kv" id="blocking"></div><div id="listrows"></div><p class="note">Bundled starter lists live in the filters folder inside the RustBrave data directory - each .txt file there is one enabled list (add your own with list-add). Favicons are fetched by the sites' own pages and cached locally; nothing is sent to any RustBrave server.</p></section>
 <section><h2>Clear browsing data</h2><div id="clears"></div><p class="note" id="cleared" hidden></p></section>
 <section><h2>About</h2><img class="slogo" src="@@LOGO@@" alt="RustBrave logo"><div class="kv" id="about"></div></section>"###;
@@ -2112,6 +3004,7 @@ function opt(label,on){var b=document.createElement('button');b.className='opt'+
 function render(d){document.getElementById('themes').innerHTML='';document.getElementById('engines').innerHTML='';document.getElementById('clears').innerHTML='';document.getElementById('listrows').innerHTML='';
 [['light','Light'],['dark','Dark'],['system','Follow system']].forEach(function(p){var b=opt(p[1],d.theme===p[0]);b.onclick=function(){rbIpc('settheme\t'+p[0]);};document.getElementById('themes').appendChild(b);});
 [['google','Google'],['duckduckgo','DuckDuckGo'],['brave','Brave Search']].forEach(function(p){var b=opt(p[1],d.engine===p[0]);b.onclick=function(){rbIpc('engine\t'+p[0]);};document.getElementById('engines').appendChild(b);});
+var srow=document.getElementById('suggestrow');srow.innerHTML='';var stx=document.createElement('span');stx.innerHTML='Remote suggestions <b>'+(d.suggest_remote?'on':'off')+'</b>';srow.appendChild(stx);[['on','On'],['off','Off']].forEach(function(p){var b=opt(p[1],(p[0]==='on')===!!d.suggest_remote);b.onclick=function(){rbIpc('setsuggest\t'+p[0]);};srow.appendChild(document.createTextNode(' '));srow.appendChild(b);});
 var bl=document.getElementById('blocking');bl.innerHTML='';var btxt=document.createElement('span');btxt.innerHTML='Blocker <b>'+(d.blocker_on?'on':'off')+'</b> - '+d.lists.length+' list'+(d.lists.length===1?'':'s')+' loaded. Blocked <b>'+d.blocked_total+'</b> all time.';bl.appendChild(btxt);[['on','Blocker on'],['off','Blocker off']].forEach(function(p){var b=opt(p[1],(p[0]==='on')===!!d.blocker_on);b.onclick=function(){rbIpc('setblocker\t'+p[0]);};bl.appendChild(document.createTextNode(' '));bl.appendChild(b);});
 (d.lists||[]).forEach(function(l){var row=document.createElement('div');row.className='lrow';var n=document.createElement('span');n.className='lname';n.textContent=l.name;row.appendChild(n);var s=document.createElement('span');s.className='lstat';s.textContent=l.ok?(l.rules+' rules, '+l.skipped+' skipped'):'unreadable';row.appendChild(s);document.getElementById('listrows').appendChild(row);});
 [['history','History'],['downloads','Downloads list'],['favicons','Favicon cache']].forEach(function(p){var b=opt(p[1],false);b.onclick=function(){rbIpc('cleardata\t'+p[0]);};document.getElementById('clears').appendChild(b);});
@@ -2121,8 +3014,8 @@ render(D);
 </script></body></html>"###;
 
 const CHROME_HTML: &str = r###"<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
-:root{--bg-chrome:#dee1e6;--toolbar:#ffffff;--fg:#202124;--fg-dim:#5f6368;--fg-faint:#80868b;--tab-bg:#c9ced6;--tab-hover:#d4d8de;--tab-active:#ffffff;--tab-fg:#3c4043;--inc-bg:#9a9dc0;--inc-hover:#a8abc9;--inc-active:#55587a;--border:#dadce0;--hover:#f1f3f4;--press:#e8eaed;--accent:#1a73e8;--accent-soft:#e8f0fe;--addr-bg:#f1f3f4;--panel:#ffffff;--focus:#1a73e8}
-html[data-theme="dark"]{--bg-chrome:#202124;--toolbar:#292a2d;--fg:#e8eaed;--fg-dim:#9aa0a6;--fg-faint:#9aa0a6;--tab-bg:#3c4043;--tab-hover:#4a4d51;--tab-active:#292a2d;--tab-fg:#e8eaed;--inc-bg:#4a4d69;--inc-hover:#565a7a;--inc-active:#6b6f95;--border:#3c4043;--hover:#3c4043;--press:#4a4d51;--accent:#8ab4f8;--accent-soft:#28303c;--addr-bg:#3c4043;--panel:#292a2d;--focus:#8ab4f8}
+:root{--bg-chrome:#ece7de;--toolbar:#fffdf8;--fg:#201a15;--fg-dim:#6b6259;--fg-faint:#7d6f61;--tab-bg:#ddd5c7;--tab-hover:#e6dfd2;--tab-active:#fffdf8;--tab-fg:#57504a;--inc-bg:#8f8bb5;--inc-hover:#a5a1c9;--inc-active:#4c4a75;--border:#e3dccd;--hover:#f3eee3;--press:#eae2d0;--accent:#c14e08;--accent-fg:#ffffff;--accent-soft:#fbe9d9;--addr-bg:#f3eee3;--panel:#fffdf8;--focus:#c14e08;--focus-ring:rgba(193,78,8,.28);--shadow-pop:0 16px 40px rgba(58,42,20,.20);--star:#c47f00}
+html[data-theme="dark"]{--bg-chrome:#16130f;--toolbar:#201c17;--fg:#f2ead9;--fg-dim:#b3a893;--fg-faint:#8f8672;--tab-bg:#2b2620;--tab-hover:#383128;--tab-active:#201c17;--tab-fg:#d8cfc0;--inc-bg:#4a4763;--inc-hover:#5b5878;--inc-active:#6a6690;--border:#3d362c;--hover:#2e2822;--press:#3b342b;--accent:#ff8a3d;--accent-fg:#2a1503;--accent-soft:#3a2a1c;--addr-bg:#2e2822;--panel:#262019;--focus:#ff8a3d;--focus-ring:rgba(255,138,61,.35);--shadow-pop:0 16px 40px rgba(0,0,0,.55);--star:#f9ab00}
 html,body{height:100%;margin:0;overflow:hidden;font-family:'Segoe UI',system-ui,sans-serif;color:var(--fg);background:var(--bg-chrome)}
 body{display:flex;flex-direction:column;transition:background-color .22s ease-out,color .22s ease-out}
 [hidden]{display:none!important}
@@ -2159,7 +3052,7 @@ body{display:flex;flex-direction:column;transition:background-color .22s ease-ou
 #addr::placeholder{color:var(--fg-dim)}
 #addr{padding-right:36px}
 .tbtn:focus-visible,#newtabbtn:focus-visible,#incognitobtn:focus-visible,.tab:focus-visible,.mark:focus-visible,.prow:focus-visible,.opt:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-#star.on{color:#f9ab00}
+#star.on{color:var(--star)}
 #star.on svg{fill:currentColor}
 #findbtn.on{color:var(--accent);background:var(--accent-soft)}
 #zoomlabel{font-size:12px;color:var(--fg-dim);min-width:38px;text-align:center;font-variant-numeric:tabular-nums}
@@ -2169,8 +3062,8 @@ body{display:flex;flex-direction:column;transition:background-color .22s ease-ou
 @keyframes loadslide{to{left:110%}}
 #findbar{display:flex;align-items:center;gap:6px;background:var(--toolbar);padding:5px 10px;flex:0 0 36px;box-sizing:border-box;border-bottom:1px solid var(--border);transition:background-color .22s ease-out}
 #findtext{flex:1;height:26px;border:1px solid var(--border);border-radius:13px;padding:0 12px;font-size:13px;outline:none;background:transparent;color:var(--fg);transition:border-color .12s ease-out,box-shadow .12s ease-out}
-#findtext:focus{border-color:var(--focus);box-shadow:0 0 0 2px rgba(138,180,248,.25)}
-.pop{position:absolute;top:86px;right:8px;width:340px;max-width:94vw;background:var(--panel);border:1px solid var(--border);border-radius:14px;box-shadow:0 12px 36px rgba(15,17,21,.28);padding:14px 16px;z-index:8;box-sizing:border-box}
+#findtext:focus{border-color:var(--focus);box-shadow:0 0 0 2px var(--focus-ring)}
+.pop{position:absolute;top:86px;right:8px;width:340px;max-width:94vw;background:var(--panel);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow-pop);padding:14px 16px;z-index:8;box-sizing:border-box}
 .pop:not([hidden]){animation:panelIn .18s ease-out both}
 .shead{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
 .shead .sic{display:flex;color:var(--accent)}
@@ -2227,7 +3120,7 @@ body,#toolbar,#panel,#dlpanel,#findbar{transition:none}
 <button class="tbtn" id="fwd" title="Forward" aria-label="Forward"><svg class="ic"><use href="#i-fwd"/></svg></button>
 <button class="tbtn" id="reload" title="Reload" aria-label="Reload"><svg class="ic"><use href="#i-reload"/></svg></button>
 <button class="tbtn" id="home" title="Home" aria-label="Home"><svg class="ic"><use href="#i-home"/></svg></button>
-<div class="addrwrap"><input id="addr" placeholder="Search Google or enter a URL" autocomplete="off" spellcheck="false"><button id="shieldbtn" class="sbtn" title="Shields" aria-label="Shields"><svg class="ic"><use href="#i-shield"/></svg></button></div>
+<div class="addrwrap"><input id="addr" placeholder="Search Google or enter a URL" autocomplete="off" spellcheck="false" role="searchbox" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button id="shieldbtn" class="sbtn" title="Shields" aria-label="Shields"><svg class="ic"><use href="#i-shield"/></svg></button></div>
 <button class="tbtn" id="mediabtn" title="Media" aria-label="Media" hidden><svg class="ic"><use href="#i-music"/></svg></button><button class="tbtn" id="star" title="Bookmark" aria-label="Bookmark"><svg class="ic"><use href="#i-star"/></svg></button>
 <button class="tbtn" id="historybtn" title="History and bookmarks" aria-label="History and bookmarks"><svg class="ic"><use href="#i-history"/></svg></button>
 
@@ -2246,7 +3139,22 @@ body,#toolbar,#panel,#dlpanel,#findbar{transition:none}
 <script>
 var addr=document.getElementById('addr');
 function rbIpc(m){try{window.ipc.postMessage(m);}catch(e){}}
-addr.addEventListener('keydown',function(e){if(e.key==='Enter'){rbIpc('go\t'+addr.value);}});
+// Suggestion dropdown renders in the native popup (the chrome webview is
+// only toolbar-high, so an in-page dropdown would be clipped). This side
+// owns keyboard state and the optional remote fetch.
+var sugItems=[],sugSel=-1,sugTimer=0,sugIsOpen=false;
+function rbAddrRect(){try{var r=addr.getBoundingClientRect();return {x:r.left,y:r.top,w:r.width,h:r.height};}catch(e){return {x:0,y:0,w:0,h:0};}}
+function rbSugSync(){var rc=rbAddrRect();rbIpc('suggestsel\t'+JSON.stringify({sel:sugSel,x:rc.x,y:rc.y,w:rc.w,h:rc.h}));}
+function rbSugHide(){if(!sugIsOpen)return;sugIsOpen=false;sugSel=-1;addr.setAttribute('aria-expanded','false');addr.removeAttribute('aria-activedescendant');rbIpc('suggesthide');}
+window.rbSuggestState=function(d){if(!d||d.for!==addr.value)return;sugItems=d.items||[];sugSel=-1;sugIsOpen=sugItems.length>0||!!d.remote;addr.setAttribute('aria-expanded',sugIsOpen?'true':'false');if(sugIsOpen)rbSugSync();};
+addr.addEventListener('input',function(){clearTimeout(sugTimer);var v=addr.value;sugTimer=setTimeout(function(){if(addr.value!==v)return;if(!v.trim()){rbSugHide();return;}var rc=rbAddrRect();rbIpc('suggest\t'+JSON.stringify({q:v,x:rc.x,y:rc.y,w:rc.w,h:rc.h}));},120);});
+addr.addEventListener('blur',function(){setTimeout(function(){if(document.activeElement!==addr)rbSugHide();},150);});
+addr.addEventListener('keydown',function(e){
+if(e.key==='ArrowDown'&&sugItems.length){e.preventDefault();sugSel=(sugSel+1)%sugItems.length;addr.setAttribute('aria-activedescendant','sugopt'+sugSel);rbSugSync();return;}
+if(e.key==='ArrowUp'&&sugItems.length){e.preventDefault();sugSel=(sugSel<=0?sugItems.length-1:sugSel-1);addr.setAttribute('aria-activedescendant','sugopt'+sugSel);rbSugSync();return;}
+if(e.key==='Escape'){rbSugHide();return;}
+if(e.key==='Enter'){if(sugSel>=0&&sugItems[sugSel]){rbIpc('go\t'+sugItems[sugSel].u);}else{rbIpc('go\t'+addr.value);}rbSugHide();}
+});
 document.addEventListener('keydown',function(e){try{if(e.ctrlKey&&!e.altKey){var k=(e.key||'').toLowerCase();if(k==='f'){e.preventDefault();rbIpc('findtoggle');}else if(k==='l'){e.preventDefault();addr.focus();addr.select();}}}catch(err){}});
 document.getElementById('back').onclick=function(){rbIpc('back');};
 document.getElementById('fwd').onclick=function(){rbIpc('forward');};
@@ -2254,6 +3162,7 @@ document.getElementById('reload').onclick=function(){rbIpc('reload');};
 document.getElementById('home').onclick=function(){rbIpc('home');};
 document.getElementById('star').onclick=function(){rbIpc('star');};
 document.getElementById('historybtn').onclick=function(){rbIpc('history');};
+document.addEventListener('mousedown',function(e){try{if(e.target.closest&&e.target.closest('#historybtn,#dlbtn,#shieldbtn,#mediabtn'))return;rbIpc('paneloutside');}catch(err){}},true);
 document.getElementById('dlbtn').onclick=function(){rbIpc('downloads');};
 document.getElementById('settingsbtn').onclick=function(){rbIpc('settings');};
 document.getElementById('shieldbtn').onclick=function(){rbIpc('shieldspanel');};
@@ -2295,6 +3204,7 @@ var note=document.createElement('div');note.className='snote';note.textContent='
 var adv=document.createElement('button');adv.className='sadv';adv.innerHTML='<svg class="ic"><use href="#i-settings"/></svg>';var as=document.createElement('span');as.textContent='Advanced options';adv.appendChild(as);var ch=document.createElement('span');ch.textContent='>';adv.appendChild(ch);adv.onclick=function(){rbIpc('settings');};p.appendChild(adv);
 p.hidden=false;};
 window.rbShieldsHide=function(){var p=document.getElementById('shieldpanel');if(p)p.hidden=true;};
+window.rbMediaBtn=function(d){var b=document.getElementById('mediabtn');if(b)b.hidden=!((d&&d.items)||[]).length;};
 window.rbMedia=function(d){var b=document.getElementById('mediabtn');var items=(d&&d.items)||[];if(b)b.hidden=!items.length;
 var p=document.getElementById('mediapanel');if(!p)return;
 if(!d||!d.open||!items.length){p.hidden=true;return;}
@@ -2313,6 +3223,116 @@ p.hidden=false;};
 window.rbHistoryHide=function(){document.getElementById('panel').hidden=true;};
 window.rbFocusAddr=function(){addr.focus();addr.select();};
 window.addEventListener('load',function(){rbIpc('ready');});
+</script></body></html>"###;
+
+/// Floating-panel page hosted by the reusable native popup webview. Same
+/// container ids and renderer functions as the in-chrome panels so
+/// `refresh_chrome` can evaluate the same panel scripts into either
+/// webview. The popup window is opaque (no transparency): the page
+/// background is the panel surface color.
+const PANEL_HTML: &str = r###"<!doctype html><html data-theme="light"><head><meta charset="utf-8"><style>
+:root{--fg:#201a15;--fg-dim:#6b6259;--fg-faint:#7d6f61;--border:#e3dccd;--hover:#f3eee3;--press:#eae2d0;--accent:#c14e08;--panel:#fffdf8;--focus:#c14e08}
+html[data-theme="dark"]{--fg:#f2ead9;--fg-dim:#b3a893;--fg-faint:#8f8672;--border:#3d362c;--hover:#2e2822;--press:#3b342b;--accent:#ff8a3d;--panel:#262019;--focus:#ff8a3d}
+html,body{height:100%}
+body{margin:0;background:var(--panel);color:var(--fg);font-family:'Segoe UI',system-ui,sans-serif;border:1px solid var(--border);box-sizing:border-box;overflow:hidden}
+#panel,#dlpanel{height:100%;overflow-y:auto;padding:10px 16px 16px;box-sizing:border-box}
+.pop{height:100%;overflow-y:auto;padding:14px 16px;box-sizing:border-box}
+.pop:not([hidden]),#panel:not([hidden]),#dlpanel:not([hidden]){animation:panelIn .18s ease-out both}
+@keyframes panelIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.ic{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2.25;stroke-linecap:round;stroke-linejoin:round;display:block}
+.tbtn{flex:0 0 auto;width:32px;height:32px;border:none;border-radius:50%;background:transparent;font-size:16px;color:var(--fg-dim);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color .12s ease-out,color .12s ease-out,transform .15s ease-out}
+.tbtn:hover{background:var(--hover);color:var(--fg)}
+.tbtn:active{transform:scale(.96)}
+.tbtn.wide{width:auto;border-radius:16px;padding:0 12px;font-size:13px}
+.tbtn:focus-visible,.prow:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.psec{font-size:12px;font-weight:600;color:var(--fg-dim);margin:10px 0 4px}
+.pempty{font-size:13px;color:var(--fg-faint);padding:2px 4px}
+.prow{display:flex;gap:10px;width:100%;text-align:left;border:none;background:transparent;padding:6px 8px;border-radius:8px;cursor:pointer;font-size:13px;color:var(--fg);transition:background-color .12s ease-out}
+.prow:hover{background:var(--hover)}
+.prow:active{background:var(--press)}
+.ptitle{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg)}
+.purl{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-faint)}
+.shead{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
+.shead .sic{display:flex;color:var(--accent)}
+.shead .sp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ssub{color:var(--fg-dim);font-size:12.5px;margin:3px 0 12px 30px}
+.sstat{background:var(--hover);border-radius:10px;padding:10px 12px;font-size:13.5px;text-align:center;margin-bottom:10px}
+.sstat b{font-size:16px}
+.snote{color:var(--fg-dim);font-size:12px;line-height:1.5;text-align:center;margin-top:8px}
+.sadv{display:flex;align-items:center;gap:8px;width:100%;padding:10px 2px 2px;background:none;border:none;border-top:1px solid var(--border);color:var(--fg);font-size:13px;cursor:pointer;margin-top:12px;text-align:left}
+.sadv:hover{background:var(--hover)}
+.sadv span:first-of-type{flex:1}
+.switch{position:relative;display:inline-block;width:44px;height:24px;flex:0 0 auto}
+.switch input{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:1}
+.switch .track{position:absolute;inset:0;border-radius:12px;background:var(--press);transition:background-color .15s ease-out;cursor:pointer}
+.switch .track::after{content:'';position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;background:#ffffff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .15s ease-out}
+.switch input:checked+.track{background:var(--accent)}
+.switch input:checked+.track::after{transform:translateX(20px)}
+.switch input:focus-visible+.track{outline:2px solid var(--focus);outline-offset:2px}
+.mrow{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border)}
+.mrow:last-child{border-bottom:none}
+.mtitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.mbtn{flex:0 0 auto;width:30px;height:30px;border:none;border-radius:50%;background:transparent;color:var(--fg);display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:background-color .12s ease-out}
+.mbtn:hover{background:var(--hover)}
+.mvol{flex:0 0 110px;accent-color:var(--accent)}
+#suggestbox{height:100%;overflow-y:auto;padding:6px;box-sizing:border-box}
+.sugg{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:none;background:transparent;padding:7px 9px;border-radius:9px;cursor:pointer;font-size:13px;color:var(--fg);font-family:inherit}
+.sugg:hover{background:var(--hover)}
+.sugg.sel{background:var(--press)}
+.sugg .ic{color:var(--fg-faint)}
+.sugg.sel .ic{color:var(--accent)}
+@media (prefers-reduced-motion: reduce){.pop:not([hidden]),#panel:not([hidden]),#dlpanel:not([hidden]){animation:none}.switch .track,.switch .track::after{transition:none}.tbtn:active{transform:none}}
+</style></head><body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol><symbol id="i-fwd" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol><symbol id="i-reload" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol><symbol id="i-home" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol><symbol id="i-star" viewBox="0 0 24 24"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/></symbol><symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol><symbol id="i-find" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol><symbol id="i-dl" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol><symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol><symbol id="i-incognito" viewBox="0 0 24 24"><circle cx="6" cy="15" r="4"/><circle cx="18" cy="15" r="4"/><path d="M14 15a2 2 0 0 0-2-2 2 2 0 0 0-2 2"/><path d="M2.5 13 5 7c.7-1.3 1.4-2 3-2"/><path d="M21.5 13 19 7c-.7-1.3 1.5-2-3-2"/><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol><symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol><symbol id="i-volx" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></symbol><symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 4 14 8-14 8z"/></symbol><symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 4v16"/><path d="M15 4v16"/></symbol></svg>
+<div id="panel" hidden></div>
+<div id="dlpanel" hidden></div>
+<div id="shieldpanel" class="pop" hidden></div>
+<div id="mediapanel" class="pop" hidden></div>
+<div id="suggestbox" hidden></div>
+<script>
+function rbIpc(m){try{window.ipc.postMessage(m);}catch(e){}}
+window.rbHistory=function(h){var p=document.getElementById('panel');p.innerHTML='';function sec(name,items){var hd=document.createElement('div');hd.className='psec';hd.textContent=name;p.appendChild(hd);if(!items||!items.length){var d=document.createElement('div');d.className='pempty';d.textContent='(empty)';p.appendChild(d);} (items||[]).forEach(function(it){var b=document.createElement('button');b.className='prow';var t=document.createElement('span');t.className='ptitle';t.textContent=it.t||it.u;b.appendChild(t);var u=document.createElement('span');u.className='purl';u.textContent=it.u;b.appendChild(u);b.onclick=function(){rbIpc('go\t'+it.u);};p.appendChild(b);});}sec('Bookmarks',h.bookmarks);sec('History',h.history);p.hidden=false;};
+window.rbHistoryHide=function(){document.getElementById('panel').hidden=true;};
+window.rbDownloads=function(items){var p=document.getElementById('dlpanel');p.innerHTML='';var hd=document.createElement('div');hd.className='psec';hd.textContent='Downloads';p.appendChild(hd);var clr=document.createElement('button');clr.className='tbtn wide';clr.textContent='Clear finished';clr.onclick=function(){rbIpc('dlclear');};p.appendChild(clr);if(!items||!items.length){var d=document.createElement('div');d.className='pempty';d.textContent='(no downloads yet)';p.appendChild(d);} (items||[]).forEach(function(it){var row=document.createElement('div');row.className='prow';var t=document.createElement('span');t.className='ptitle';t.textContent=it.t;row.appendChild(t);var s=document.createElement('span');s.className='purl';s.textContent=it.s+(it.sz?' \u00B7 '+it.sz:'');row.appendChild(s);function btn(label,msg){var b=document.createElement('button');b.className='tbtn wide';b.textContent=label;b.onclick=function(){rbIpc(msg);};row.appendChild(b);}if(it.held){btn('Keep anyway','dlkeep\t'+it.id);btn('Discard','dldiscard\t'+it.id);}if(it.complete){btn('Open','dlopen\t'+it.id);btn('Folder','dlfolder\t'+it.id);}p.appendChild(row);});p.hidden=false;};
+window.rbDownloadsHide=function(){document.getElementById('dlpanel').hidden=true;};
+window.rbShields=function(d){var p=document.getElementById('shieldpanel');if(!p||!d||!d.host)return;p.innerHTML='';
+var head=document.createElement('div');head.className='shead';
+var ic=document.createElement('span');ic.className='sic';ic.innerHTML='<svg class="ic"><use href="#i-shield"/></svg>';head.appendChild(ic);
+var hn=document.createElement('span');hn.className='sp';hn.textContent=d.host;head.appendChild(hn);
+var lab=document.createElement('label');lab.className='switch';lab.title='Shields for this site';
+var inp=document.createElement('input');inp.type='checkbox';inp.checked=!d.down;inp.setAttribute('aria-label','Shields for this site');
+inp.onchange=function(){rbIpc('shieldtoggle');};
+var tr=document.createElement('span');tr.className='track';lab.appendChild(inp);lab.appendChild(tr);head.appendChild(lab);p.appendChild(head);
+var sub=document.createElement('div');sub.className='ssub';sub.textContent=d.down?'Shields down for this site':'Shields up for this site';p.appendChild(sub);
+var st=document.createElement('div');st.className='sstat';var bn=document.createElement('b');bn.textContent=d.page;st.appendChild(bn);st.appendChild(document.createTextNode(' trackers, ads and more blocked on this page'));p.appendChild(st);
+var tot=document.createElement('div');tot.className='snote';tot.textContent=d.total+' blocked all time';p.appendChild(tot);
+if(!d.on){var off=document.createElement('div');off.className='snote';off.textContent='The blocker is off - turn it on in Settings.';p.appendChild(off);}
+var note=document.createElement('div');note.className='snote';note.textContent='If this site seems broken, try Shields down.';p.appendChild(note);
+var adv=document.createElement('button');adv.className='sadv';adv.innerHTML='<svg class="ic"><use href="#i-settings"/></svg>';var as=document.createElement('span');as.textContent='Advanced options';adv.appendChild(as);var ch=document.createElement('span');ch.textContent='>';adv.appendChild(ch);adv.onclick=function(){rbIpc('settings');};p.appendChild(adv);
+p.hidden=false;};
+window.rbShieldsHide=function(){var p=document.getElementById('shieldpanel');if(p)p.hidden=true;};
+window.rbMedia=function(d){var items=(d&&d.items)||[];
+var p=document.getElementById('mediapanel');if(!p)return;
+if(!d||!d.open||!items.length){p.hidden=true;return;}
+p.innerHTML='';
+items.forEach(function(it){
+var row=document.createElement('div');row.className='mrow';
+var tt=document.createElement('span');tt.className='mtitle';tt.textContent=it.t||'Tab';row.appendChild(tt);
+function mbtn(icon,act,label){var btn=document.createElement('button');btn.className='mbtn';btn.setAttribute('aria-label',label);btn.title=label;btn.innerHTML='<svg class="ic"><use href="#i-'+icon+'"/></svg>';btn.onclick=function(){rbIpc('mediacmd\t'+it.id+'\t'+act);};return btn;}
+row.appendChild(mbtn(it.playing?'pause':'play','playpause','Play or pause'));
+var vol=document.createElement('input');vol.type='range';vol.min='0';vol.max='100';vol.className='mvol';vol.value=it.vol;vol.setAttribute('aria-label','Volume');
+vol.oninput=function(){rbIpc('mediacmd\t'+it.id+'\tvolume\t'+vol.value);};
+row.appendChild(vol);
+row.appendChild(mbtn(it.muted?'volx':'vol','mutetoggle','Mute or unmute'));
+p.appendChild(row);});
+p.hidden=false;};
+window.rbPanelKind=function(k){try{var all=['panel','dlpanel','shieldpanel','mediapanel','suggestbox'];for(var i=0;i<all.length;i++){var e=document.getElementById(all[i]);if(e)e.hidden=true;}var map={history:'panel',downloads:'dlpanel',shields:'shieldpanel',media:'mediapanel',suggest:'suggestbox'};var t=document.getElementById(map[k]||'');if(t)t.hidden=false;}catch(e){}};
+var sugItems=[],sugSelNow=-1;
+function rbSugPaint(sel){sugSelNow=sel;var box=document.getElementById('suggestbox');if(!box)return;box.innerHTML='';sugItems.forEach(function(it,i){var b=document.createElement('button');b.type='button';b.className='sugg'+(i===sel?' sel':'');b.id='sugopt'+i;b.setAttribute('role','option');b.setAttribute('aria-selected',i===sel?'true':'false');var ic=document.createElement('span');ic.innerHTML='<svg class="ic"><use href="#i-'+(it.k==='bookmark'?'star':it.k==='history'?'history':'find')+'"/></svg>';b.appendChild(ic);var t=document.createElement('span');t.className='ptitle';t.textContent=it.t||it.u;b.appendChild(t);var u=document.createElement('span');u.className='purl';u.textContent=it.u;b.appendChild(u);b.addEventListener('mousedown',function(e){e.preventDefault();rbIpc('go\t'+it.u);});box.appendChild(b);});}
+window.rbSugShow=function(d){try{if(!d)return;sugItems=d.items||[];rbSugPaint(-1);}catch(e){}};
+window.rbSugSel=function(n){try{rbSugPaint(n);}catch(e){}};
+window.rbSugRemote=function(d){try{if(!d)return;(d.items||[]).forEach(function(it){if(!sugItems.some(function(x){return x.u===it.u;}))sugItems.push(it);});if(sugItems.length>8)sugItems=sugItems.slice(0,8);rbSugPaint(sugSelNow);}catch(e){}};
+document.addEventListener('keydown',function(e){if(e.key==='Escape'){rbIpc('panelclose');}});
 </script></body></html>"###;
 
 #[cfg(test)]

@@ -167,6 +167,217 @@ pub fn blocked_governed(
     Ok(engine.check_network_request(&request).matched)
 }
 
+/// Upper bound on one injected cosmetic stylesheet, in bytes. Rules past
+/// the cap are dropped in deterministic (sorted) order.
+const COSMETIC_CSS_MAX: usize = 1024 * 1024;
+
+/// Cosmetic resources for one URL: the stylesheet built from URL-specific
+/// rules, plus the exception set and generichide flag that gate the
+/// generic class/id sweep ([`generic_cosmetic_css`]).
+pub struct UrlCosmetic {
+    pub css: String,
+    pub exceptions: std::collections::HashSet<String>,
+    pub generichide: bool,
+}
+
+/// Build the URL-specific cosmetic stylesheet for `url`. Only rules the
+/// engine can express as pure CSS are included: hide selectors
+/// (`display: none`) and procedural/action filters whose `as_css`
+/// succeeds. Scriptlet injections are deliberately not used: executing
+/// list-supplied JavaScript inside pages is a trust boundary this browser
+/// does not cross. True procedural filters (e.g. `:has-text`) are skipped
+/// rather than approximated.
+pub fn url_cosmetic(engine: &adblock::Engine, url: &str) -> UrlCosmetic {
+    let resources = engine.url_cosmetic_resources(url);
+    let mut css = String::new();
+    let mut hide: Vec<String> = resources.hide_selectors.into_iter().collect();
+    hide.sort();
+    for sel in &hide {
+        push_css_rule(&mut css, sel, "display: none !important");
+    }
+    let mut extra: Vec<(String, String)> = Vec::new();
+    for json in &resources.procedural_actions {
+        if let Ok(parsed) =
+            serde_json::from_str::<adblock::cosmetic_filter_cache::ProceduralOrActionFilter>(json)
+            && let Some(pair) = parsed.as_css()
+        {
+            extra.push(pair);
+        }
+    }
+    extra.sort();
+    for (sel, style) in &extra {
+        push_css_rule(&mut css, sel, style);
+    }
+    UrlCosmetic {
+        css,
+        exceptions: resources.exceptions,
+        generichide: resources.generichide,
+    }
+}
+
+/// Stylesheet for generic (`##`) rules matching classes/ids present on a
+/// page. `exceptions` comes from [`url_cosmetic`] for the same URL.
+/// Callers must skip this sweep when `generichide` is set.
+pub fn generic_cosmetic_css(
+    engine: &adblock::Engine,
+    classes: &[String],
+    ids: &[String],
+    exceptions: &std::collections::HashSet<String>,
+) -> String {
+    let mut sels = engine.hidden_class_id_selectors(classes.iter(), ids.iter(), exceptions);
+    sels.sort();
+    sels.dedup();
+    let mut css = String::new();
+    for sel in &sels {
+        push_css_rule(&mut css, sel, "display: none !important");
+    }
+    css
+}
+
+/// Where a suggestion came from. Serialized to the UI as
+/// "bookmark" | "history".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestionKind {
+    Bookmark,
+    History,
+}
+
+impl SuggestionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SuggestionKind::Bookmark => "bookmark",
+            SuggestionKind::History => "history",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub url: String,
+    pub title: String,
+    pub kind: SuggestionKind,
+}
+
+/// Ranked local suggestions for the address bar and new-tab search box.
+///
+/// Matching is case-insensitive substring over URL and title. Ranking:
+/// URL-prefix match (after scheme/www stripping) beats URL substring,
+/// which beats title substring; at equal quality bookmarks beat history
+/// and newer entries beat older ones (store order is chronological).
+/// An empty query returns the most recent bookmarks and history.
+/// Results are deduplicated by URL; a bookmark wins over a history
+/// entry for the same URL.
+pub fn suggestions(
+    bookmarks: &[crate::store::Bookmark],
+    history: &[crate::store::HistoryEntry],
+    query: &str,
+    limit: usize,
+) -> Vec<Suggestion> {
+    let q = query.trim().to_lowercase();
+    let mut scored: Vec<(i32, bool, i64, Suggestion)> = Vec::new();
+    let mut consider = |url: &str, title: &str, ts: i64, bookmark: bool| {
+        let tier = if q.is_empty() {
+            1
+        } else {
+            match match_tier(&q, url, title) {
+                Some(t) => t,
+                None => return,
+            }
+        };
+        scored.push((
+            tier,
+            bookmark,
+            ts,
+            Suggestion {
+                url: url.to_string(),
+                title: title.to_string(),
+                kind: if bookmark {
+                    SuggestionKind::Bookmark
+                } else {
+                    SuggestionKind::History
+                },
+            },
+        ));
+    };
+    for b in bookmarks {
+        consider(&b.url, &b.title, b.ts, true);
+    }
+    for h in history {
+        consider(&h.url, &h.title, h.ts, false);
+    }
+    scored.sort_by_key(|x| std::cmp::Reverse((x.0, x.1, x.2)));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, _, s) in scored {
+        if seen.insert(s.url.clone()) {
+            out.push(s);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn match_tier(q: &str, url: &str, title: &str) -> Option<i32> {
+    let bare = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let bare = bare.strip_prefix("www.").unwrap_or(bare);
+    if bare.to_lowercase().starts_with(q) {
+        Some(3)
+    } else if url.to_lowercase().contains(q) {
+        Some(2)
+    } else if title.to_lowercase().contains(q) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Autocomplete endpoint for opt-in remote suggestions. Plain HTTP by
+/// design: the browser carries no TLS client, and the endpoint answers
+/// over HTTP. Only used when the user enables remote suggestions.
+pub fn suggest_remote_url(query: &str) -> String {
+    format!(
+        "http://suggestqueries.google.com/complete/search?client=firefox&q={}",
+        form_encode(query)
+    )
+}
+
+/// Parse a suggest response (`[query, [completions...], ...]`) into at
+/// most `limit` completion strings. Malformed bodies yield an empty vec.
+pub fn parse_suggest_response(body: &str, limit: usize) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = value.get(1).and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(serde_json::Value::as_str)
+        .take(limit)
+        .map(str::to_string)
+        .collect()
+}
+
+fn push_css_rule(css: &mut String, selector: &str, style: &str) {
+    if !css_selector_ok(selector) || !css_selector_ok(style) {
+        return;
+    }
+    let rule = format!("{selector}{{{style}}}");
+    if css.len() + rule.len() <= COSMETIC_CSS_MAX {
+        css.push_str(&rule);
+    }
+}
+
+/// Selectors and styles come from user-installed filter lists; refuse
+/// anything that could break out of the stylesheet being injected.
+fn css_selector_ok(text: &str) -> bool {
+    !text.contains(['{', '}', '<'])
+}
+
 /// Lowercase only the host[:port] segment of a URL.
 fn lower_host_segment(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -1101,5 +1312,161 @@ mod tests {
                 skipped: 3
             }
         );
+    }
+
+    #[test]
+    fn cosmetic_url_specific_hide_rule_becomes_css() {
+        let engine = super::engine_from_texts(&["example.com##.adslot\n"]);
+        let got = super::url_cosmetic(&engine, "https://example.com/page");
+        assert!(
+            got.css.contains(".adslot{display: none !important}"),
+            "{}",
+            got.css
+        );
+        assert!(!got.generichide);
+        let other = super::url_cosmetic(&engine, "https://other.example/page");
+        assert!(other.css.is_empty(), "{}", other.css);
+    }
+
+    #[test]
+    fn cosmetic_procedural_style_rule_becomes_css() {
+        let engine =
+            super::engine_from_texts(&["example.com##.styled:style(color: rgb(1, 2, 3))\n"]);
+        let got = super::url_cosmetic(&engine, "https://example.com/page");
+        assert!(
+            got.css.contains(".styled{") && got.css.contains("color:"),
+            "{}",
+            got.css
+        );
+    }
+
+    #[test]
+    fn cosmetic_generichide_keeps_specific_rules() {
+        let engine = super::engine_from_texts(&["example.com##.x\n@@||example.com^$generichide\n"]);
+        let got = super::url_cosmetic(&engine, "https://example.com/page");
+        assert!(got.generichide);
+        assert!(
+            got.css.contains(".x{display: none !important}"),
+            "{}",
+            got.css
+        );
+    }
+
+    #[test]
+    fn generic_cosmetic_css_hides_listed_class_unless_excepted() {
+        let engine = super::engine_from_texts(&["##.pubad\n"]);
+        let res = super::url_cosmetic(&engine, "https://example.com/page");
+        let css =
+            super::generic_cosmetic_css(&engine, &["pubad".to_string()], &[], &res.exceptions);
+        assert!(css.contains(".pubad{display: none !important}"), "{css}");
+
+        let engine = super::engine_from_texts(&["##.pubad\nexample.com#@#.pubad\n"]);
+        let res = super::url_cosmetic(&engine, "https://example.com/page");
+        let css =
+            super::generic_cosmetic_css(&engine, &["pubad".to_string()], &[], &res.exceptions);
+        assert!(!css.contains(".pubad"), "{css}");
+    }
+
+    #[test]
+    fn cosmetic_selector_guard_rejects_breakout_chars() {
+        assert!(super::css_selector_ok(".adslot"));
+        assert!(!super::css_selector_ok(".a{color:red}"));
+        assert!(!super::css_selector_ok(".a</style>"));
+    }
+
+    fn bm(title: &str, url: &str, ts: i64) -> crate::store::Bookmark {
+        crate::store::Bookmark {
+            title: title.to_string(),
+            url: url.to_string(),
+            ts,
+        }
+    }
+
+    fn hist(url: &str, title: &str, ts: i64) -> crate::store::HistoryEntry {
+        crate::store::HistoryEntry {
+            url: url.to_string(),
+            title: title.to_string(),
+            ts,
+        }
+    }
+
+    #[test]
+    fn suggestions_rank_prefix_then_url_then_title() {
+        let bookmarks = vec![bm("Example", "https://example.com/", 100)];
+        let history = vec![
+            hist("https://sub.example.com/page", "Example Site", 200),
+            hist("https://other.org/", "My Example Title", 300),
+        ];
+        let got = super::suggestions(&bookmarks, &history, "example", 10);
+        let urls: Vec<&str> = got.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/",
+                "https://sub.example.com/page",
+                "https://other.org/"
+            ]
+        );
+        assert_eq!(got[0].kind, super::SuggestionKind::Bookmark);
+        assert_eq!(got[2].kind, super::SuggestionKind::History);
+    }
+
+    #[test]
+    fn suggestions_bookmark_wins_dedup_and_recency_breaks_ties() {
+        let bookmarks = vec![bm("Docs", "https://example.com/docs", 100)];
+        let history = vec![
+            hist("https://example.com/docs", "Docs", 999),
+            hist("https://news.example/a", "News A", 5),
+            hist("https://news.example/b", "News B", 9),
+        ];
+        let got = super::suggestions(&bookmarks, &history, "example.com/docs", 10);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, super::SuggestionKind::Bookmark);
+
+        let got = super::suggestions(&bookmarks, &history, "news", 10);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].url.ends_with("/b"), "{}", got[0].url);
+    }
+
+    #[test]
+    fn suggestions_case_insensitive_limited_and_empty_query() {
+        let bookmarks = vec![bm("Example", "https://example.com/", 100)];
+        let history = vec![hist("https://other.org/", "Other", 200)];
+        let got = super::suggestions(&bookmarks, &history, "EXA", 10);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].url, "https://example.com/");
+
+        let got = super::suggestions(&bookmarks, &history, "", 10);
+        assert_eq!(got.len(), 2);
+        // Equal quality: bookmark first, then the newer history entry.
+        assert_eq!(got[0].kind, super::SuggestionKind::Bookmark);
+        assert_eq!(got[1].url, "https://other.org/");
+
+        let got = super::suggestions(&bookmarks, &history, "", 1);
+        assert_eq!(got.len(), 1);
+
+        let got = super::suggestions(&bookmarks, &history, "zzz-no-match", 10);
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn suggest_remote_url_encodes_query() {
+        assert_eq!(
+            super::suggest_remote_url("rust lang"),
+            "http://suggestqueries.google.com/complete/search?client=firefox&q=rust+lang"
+        );
+    }
+
+    #[test]
+    fn parse_suggest_response_extracts_completions() {
+        let body = r#"["rust",["rustdesk","rust lang","rust gone"],[],{}]"#;
+        assert_eq!(
+            super::parse_suggest_response(body, 8),
+            vec!["rustdesk", "rust lang", "rust gone"]
+        );
+        assert_eq!(super::parse_suggest_response(body, 2).len(), 2);
+        assert!(super::parse_suggest_response("not json", 8).is_empty());
+        assert!(super::parse_suggest_response(r#"{"x":1}"#, 8).is_empty());
+        assert!(super::parse_suggest_response(r#"["q","not-an-array"]"#, 8).is_empty());
     }
 }

@@ -222,16 +222,16 @@
       "at": "2026-12-14T10:08:05Z"
     },
     "gui-help": {
-      "hash": "5bdc16d2fce5fad822a6b12e10c050c9c787a942146f6ae964a10ea929ecf36a",
-      "at": "2026-12-14T15:19:12Z"
+      "hash": "f0c72e222820362b65a36ec312e1ac2043d2e6f22effcb46f59d8ab5a38f2b31",
+      "at": "2026-12-15T12:14:09Z"
     },
     "gui-version": {
       "hash": "5609219a37b508f5bbd0beb9b9844d3fa99aeeb56c019fe50e053e6d6813864c",
       "at": "2026-12-14T15:19:12Z"
     },
     "help": {
-      "hash": "b8577afce6ef9bb49de60537ad1df23a37f78ceeca19980567a2ed3aca045374",
-      "at": "2026-12-14T15:19:12Z"
+      "hash": "0c6393039e72d16e63c02568f74c4fd7ca46eb748c79d844a6e4edcb23f62b04",
+      "at": "2026-12-15T12:14:09Z"
     },
     "list-add": {
       "hash": "6145d26bf703789cf13c1deabd1f445f4ae393ff2e27616379b40e59e85b9163",
@@ -380,6 +380,18 @@
     "su-unknown-engine": {
       "hash": "af6ae14b1f38f7b8401a12602351dffdd3d988d13453d6ef13d26b4e40ad6027",
       "at": "2026-12-13T14:25:24Z"
+    },
+    "suggest-basic": {
+      "hash": "d59e1d8523fb93dbc6f6768b04df018b43495c201dcea902a998746c04e7d13b",
+      "at": "2026-12-15T12:14:09Z"
+    },
+    "suggest-empty": {
+      "hash": "f921454d9d7f4dab74324fbe1aee17d82069c741298874625c7221d5959ca11e",
+      "at": "2026-12-15T12:14:09Z"
+    },
+    "suggest-no-match": {
+      "hash": "7fd16d9fb4b38c275be65d1663a688a42260bd723adef7e809581f84ea641ede",
+      "at": "2026-12-15T12:14:10Z"
     },
     "theme-bad-value": {
       "hash": "ba9a47e0fe0efccb771cb6eaee4f3d77aaffd6e01344122e430fc291a33f5d26",

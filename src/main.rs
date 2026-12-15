@@ -18,6 +18,7 @@ Usage:
   rustbrave list-remove <name>   delete a filter list
   rustbrave download-name <url> [filename]  print the sanitized download filename
   rustbrave search-url <engine> <text>  print the search URL for an engine
+  rustbrave suggest <text>       print ranked local suggestions (url, title, kind)
   rustbrave theme [light|dark|system]  print or set the theme setting
   rustbrave blocker [on|off]    print or set the master blocker switch
   rustbrave shields <url> [up|down]  print or set shields for a site
@@ -168,6 +169,14 @@ fn run() -> u8 {
                 }
             },
         },
+        [cmd, rest @ ..] if cmd == "suggest" => {
+            let text = rest.join(" ");
+            let store = store::Store::load_default();
+            for s in core::suggestions(&store.bookmarks, &store.history, &text, 8) {
+                println!("{}\t{}\t{}", s.url, s.title, s.kind.as_str());
+            }
+            0
+        }
         [cmd, rest @ ..] if cmd == "download-name" => match rest.split_first() {
             Some((url, parts)) if !url.trim().is_empty() => {
                 let joined = parts.join(" ");

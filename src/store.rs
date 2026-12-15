@@ -133,6 +133,10 @@ pub struct Settings {
     /// Sites with Shields down, keyed hosts (lowercase, www stripped).
     #[serde(default)]
     pub shields_off: Vec<String>,
+    /// Fetch remote search suggestions while typing (default off: typed
+    /// text goes to the search provider only when explicitly enabled).
+    #[serde(default)]
+    pub suggest_remote: bool,
     /// Lifetime count of requests the filter proxy has blocked.
     #[serde(default)]
     pub blocked_total: u64,
@@ -153,6 +157,7 @@ impl Default for Settings {
             theme: "system".to_string(),
             blocker: "on".to_string(),
             shields_off: Vec::new(),
+            suggest_remote: false,
             blocked_total: 0,
         }
     }
@@ -317,6 +322,7 @@ mod tests {
             theme: "dark".to_string(),
             blocker: "off".to_string(),
             shields_off: vec!["example.com".to_string()],
+            suggest_remote: true,
             blocked_total: 42,
         };
         settings.save(&dir).unwrap();
