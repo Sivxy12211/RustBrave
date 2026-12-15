@@ -2956,11 +2956,11 @@ try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,ge
 var rbOrigFetch=window.fetch;
 if(rbOrigFetch){window.fetch=function(){var a=arguments,u='';try{u=String((a[0]&&a[0].url)||a[0]||'');}catch(e){}
 var p=rbOrigFetch.apply(this,a);
-if(window.__rbAdblockActive&&u.indexOf('/youtubei/')>=0){return p.then(function(res){try{return res.clone().json().then(function(j){try{if(j&&j.adPlacements){delete j.adPlacements;return new Response(JSON.stringify(j),{status:res.status,headers:{'Content-Type':'application/json'}});}}catch(e){}return res;},function(){return res;});}catch(e){return res;}});}
+if(u.indexOf('/youtubei/')>=0){return p.then(function(res){try{return res.clone().json().then(function(j){try{if(j&&j.adPlacements){delete j.adPlacements;return new Response(JSON.stringify(j),{status:res.status,headers:{'Content-Type':'application/json'}});}}catch(e){}return res;},function(){return res;});}catch(e){return res;}});}
 return p;};}
 try{var rbXhrOpen=XMLHttpRequest.prototype.open,rbXhrSend=XMLHttpRequest.prototype.send;
 XMLHttpRequest.prototype.open=function(m,u){try{this.__rbUrl=String(u||'');}catch(e){}return rbXhrOpen.apply(this,arguments);};
-XMLHttpRequest.prototype.send=function(){var self=this;try{if(window.__rbAdblockActive&&self.__rbUrl&&self.__rbUrl.indexOf('/youtubei/')>=0&&(self.responseType===''||self.responseType==='text')){self.addEventListener('load',function(){try{var t=self.responseText;if(t&&t.indexOf('adPlacements')>=0){var j=JSON.parse(t);if(j&&j.adPlacements){delete j.adPlacements;var txt=JSON.stringify(j);Object.defineProperty(self,'responseText',{configurable:true,get:function(){return txt;}});}}}catch(e){}});}}catch(e){}return rbXhrSend.apply(this,arguments);};}
+XMLHttpRequest.prototype.send=function(){var self=this;try{if(self.__rbUrl&&self.__rbUrl.indexOf('/youtubei/')>=0&&(self.responseType===''||self.responseType==='text')){self.addEventListener('load',function(){try{var t=self.responseText;if(t&&t.indexOf('adPlacements')>=0){var j=JSON.parse(t);if(j&&j.adPlacements){delete j.adPlacements;var txt=JSON.stringify(j);Object.defineProperty(self,'responseText',{configurable:true,get:function(){return txt;}});}}}catch(e){}});}}catch(e){}return rbXhrSend.apply(this,arguments);};}
 catch(e){}
 }}catch(e){}
 var rbWheelAcc=0,rbWheelTimer=0;
