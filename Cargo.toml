@@ -9,6 +9,10 @@ adblock = { version = "0.11", default-features = false, features = ["embedded-do
 rmp = "=0.8.13" # pin: adblock's rmp-serde 0.15.5 breaks on rmp 0.8.15 (read_data_* removed)
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+# HTTPS client for filter-list updates and native favicon fetching.
+# rustls (ring + webpki roots) is the default TLS provider; no
+# certificate verification is ever disabled.
+ureq = { version = "3", features = ["rustls"] }
 tao = "0.38.0"
 wry = "0.58.2"
 

@@ -85,6 +85,11 @@ enum UserEvent {
         query: String,
         items: Vec<String>,
     },
+    /// Background filter-list update finished: (list name, human
+    /// result, success) per attempted list.
+    FilterListsUpdated {
+        results: Vec<(String, String, bool)>,
+    },
 }
 
 /// Which floating panel the popup window is currently showing.
@@ -255,6 +260,8 @@ struct App {
     /// Last address-bar suggest payload, replayed when the popup webview
     /// finishes creating after the first suggest request.
     suggest_payload: Option<String>,
+    /// A background filter-list update is running.
+    lists_updating: bool,
     /// Physical (x, y, w, h) measured from the address bar by chrome JS.
     suggest_rect: Option<(i32, i32, u32, u32)>,
     target: Option<EventLoopWindowTarget<UserEvent>>,
@@ -315,6 +322,7 @@ pub fn launch() -> u8 {
         suggest_items: 0,
         suggest_query: String::new(),
         suggest_payload: None,
+        lists_updating: false,
         suggest_rect: None,
         target: None,
     };
@@ -327,6 +335,10 @@ pub fn launch() -> u8 {
         eprintln!("rustbrave: could not create the first tab (is the WebView2 Runtime installed?)");
         return 1;
     }
+    // Background filter-list maintenance: install/refresh the
+    // catalogued lists when due (missing full lists replace the
+    // bundled starters; stale lists refresh per their ! Expires).
+    app.spawn_list_update(false);
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -1010,6 +1022,9 @@ impl App {
                     items.len()
                 ));
             }
+            UserEvent::FilterListsUpdated { results } => {
+                self.log(&format!("filter lists updated n={}", results.len()));
+            }
         }
         match event {
             UserEvent::Navigated { tab, url } => {
@@ -1039,6 +1054,16 @@ impl App {
             }
             UserEvent::RemoteSuggestions { tab, query, items } => {
                 self.apply_remote_suggestions(tab, &query, items);
+                false
+            }
+            UserEvent::FilterListsUpdated { .. } => {
+                self.lists_updating = false;
+                // Rebuild the shared engine from disk and re-push
+                // page state so new lists apply without a restart.
+                *core::lock_engine(&self.adblock_engine) = lists::load_engine();
+                self.repush_all_page_blocking();
+                self.refresh_chrome();
+                self.update_settings_pages();
                 false
             }
         }
@@ -1469,6 +1494,15 @@ impl App {
                 }
                 false
             }
+            "updatelists" => {
+                let from_settings =
+                    matches!(from, Source::Tab(id) if self.tab(id).is_some_and(|t| t.is_settings));
+                if matches!(from, Source::Chrome) || from_settings {
+                    self.spawn_list_update(true);
+                    self.refresh_chrome();
+                }
+                false
+            }
             "setsuggest" => {
                 let from_settings =
                     matches!(from, Source::Tab(id) if self.tab(id).is_some_and(|t| t.is_settings));
@@ -1824,6 +1858,41 @@ impl App {
         for (id, url) in targets {
             self.apply_page_blocking(id, &url);
         }
+    }
+
+    /// Fetch catalogued filter lists on a background thread. With
+    /// `force_all` every catalogued list is attempted (manual
+    /// update); otherwise only due lists (missing or past TTL,
+    /// with retry backoff) are fetched.
+    fn spawn_list_update(&mut self, force_all: bool) {
+        if self.lists_updating {
+            return;
+        }
+        let names: Vec<String> = if force_all {
+            lists::CATALOG.iter().map(|c| c.name.to_string()).collect()
+        } else {
+            lists::due_names()
+        };
+        if names.is_empty() {
+            return;
+        }
+        self.lists_updating = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let results: Vec<(String, String, bool)> = lists::update_names(&names)
+                .into_iter()
+                .map(|(name, result)| match result {
+                    Ok(lists::UpdateOutcome::Updated { rules, .. }) => {
+                        (name, format!("updated ({rules} rules)"), true)
+                    }
+                    Ok(lists::UpdateOutcome::NotModified) => {
+                        (name, "already current".to_string(), true)
+                    }
+                    Err(e) => (name, e.to_string(), false),
+                })
+                .collect();
+            let _ = proxy.send_event(UserEvent::FilterListsUpdated { results });
+        });
     }
 
     fn apply_suggest_setting(&mut self, value: &str) {
@@ -2195,6 +2264,7 @@ impl App {
             "recent": recent,
             "session": session,
             "total": total,
+            "lists_text": lists_status_text(),
         })
     }
 
@@ -2984,16 +3054,54 @@ fn newtab_html(store: &Store, theme: &str) -> String {
 }
 
 /// What the settings page needs to render its controls.
+/// One-line filter-list status for the Shields panel, e.g.
+/// "EasyList: 71,234 rules, updated 2026-12-15 · EasyPrivacy:
+/// bundled starter (40 rules)". Only catalogued lists and their
+/// starters are named; user lists stay in Settings.
+fn lists_status_text() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for info in lists::infos() {
+        if !info.catalogued {
+            continue;
+        }
+        let rules = info.counts.map_or(0, |c| c.rules);
+        let text = if info.starter {
+            format!("{}: bundled starter ({rules} rules)", info.title)
+        } else if info.meta.status.starts_with("error:") {
+            format!("{}: update failed - keeping last good list", info.title)
+        } else if info.meta.updated_at > 0 {
+            format!(
+                "{}: {rules} rules, updated {}",
+                info.title,
+                lists::fmt_date(info.meta.updated_at)
+            )
+        } else {
+            format!("{}: not installed", info.title)
+        };
+        parts.push(text);
+    }
+    parts.join(" \u{00B7} ")
+}
+
 fn settings_payload(app: &App) -> serde_json::Value {
     app.flush_block_total();
-    let lists: Vec<serde_json::Value> = lists::summaries()
+    let lists: Vec<serde_json::Value> = lists::infos()
         .iter()
         .map(|l| {
             serde_json::json!({
                 "name": l.name,
+                "title": l.title,
                 "ok": l.counts.is_ok(),
                 "rules": l.counts.as_ref().map(|c| c.rules).unwrap_or(0),
                 "skipped": l.counts.as_ref().map(|c| c.skipped).unwrap_or(0),
+                "starter": l.starter,
+                "updated": if l.meta.updated_at > 0 {
+                    lists::fmt_date(l.meta.updated_at)
+                } else {
+                    String::new()
+                },
+                "version": l.meta.version.clone().unwrap_or_default(),
+                "status": l.meta.status.clone(),
             })
         })
         .collect();
@@ -3176,7 +3284,7 @@ const SETTINGS_CSS: &str = r###"<style>:root{--s-bg:#f6f2ea;--s-fg:#201a15;--s-d
 const SETTINGS_BODY: &str = r###"<h1>Settings</h1><p class="lead">RustBrave preferences - saved locally, applied immediately.</p>
 <section><h2>Appearance</h2><div id="themes"></div></section>
 <section><h2>Search engine</h2><div id="engines"></div><div id="suggestrow"></div><p class="note">Remote suggestions send the text you type in the address bar to Google's autocomplete endpoint (suggestqueries.google.com) over HTTP and show its completions. Requires the Google or DuckDuckGo search engine. Off by default - nothing is sent while off. Suggestions from your own history and bookmarks always work offline.</p></section>
-<section><h2>Privacy</h2><div class="kv" id="blocking"></div><div id="listrows"></div><p class="note">Bundled starter lists live in the filters folder inside the RustBrave data directory - each .txt file there is one enabled list (add your own with list-add). Favicons are fetched by the sites' own pages and cached locally; nothing is sent to any RustBrave server.</p></section>
+<section><h2>Privacy</h2><div class="kv" id="blocking"></div><div id="listrows"></div><div style="margin-top:10px"><button class="opt" id="updatelists" type="button">Update filter lists</button></div><p class="note">EasyList and EasyPrivacy update automatically from their canonical source (easylist.to) and fall back to the installed copy when offline. A bundled 16-domain tracker list always blocks unless Shields is down for the site or the blocker is off. Each .txt file in the filters folder of the RustBrave data directory is one enabled list (add your own with list-add). Nothing is sent to any RustBrave server.</p></section>
 <section><h2>Clear browsing data</h2><div id="clears"></div><p class="note" id="cleared" hidden></p></section>
 <section><h2>About</h2><img class="slogo" src="@@LOGO@@" alt="RustBrave logo"><div class="kv" id="about"></div></section>"###;
 
@@ -3187,7 +3295,7 @@ function render(d){document.getElementById('themes').innerHTML='';document.getEl
 [['google','Google'],['duckduckgo','DuckDuckGo'],['brave','Brave Search']].forEach(function(p){var b=opt(p[1],d.engine===p[0]);b.onclick=function(){rbIpc('engine\t'+p[0]);};document.getElementById('engines').appendChild(b);});
 var srow=document.getElementById('suggestrow');srow.innerHTML='';var stx=document.createElement('span');stx.innerHTML='Remote suggestions <b>'+(d.suggest_remote?'on':'off')+'</b>';srow.appendChild(stx);[['on','On'],['off','Off']].forEach(function(p){var b=opt(p[1],(p[0]==='on')===!!d.suggest_remote);b.onclick=function(){rbIpc('setsuggest\t'+p[0]);};srow.appendChild(document.createTextNode(' '));srow.appendChild(b);});
 var bl=document.getElementById('blocking');bl.innerHTML='';var btxt=document.createElement('span');btxt.innerHTML='Blocker <b>'+(d.blocker_on?'on':'off')+'</b> - '+d.lists.length+' list'+(d.lists.length===1?'':'s')+' loaded. Blocked <b>'+d.blocked_total+'</b> all time.';bl.appendChild(btxt);[['on','Blocker on'],['off','Blocker off']].forEach(function(p){var b=opt(p[1],(p[0]==='on')===!!d.blocker_on);b.onclick=function(){rbIpc('setblocker\t'+p[0]);};bl.appendChild(document.createTextNode(' '));bl.appendChild(b);});
-(d.lists||[]).forEach(function(l){var row=document.createElement('div');row.className='lrow';var n=document.createElement('span');n.className='lname';n.textContent=l.name;row.appendChild(n);var s=document.createElement('span');s.className='lstat';s.textContent=l.ok?(l.rules+' rules, '+l.skipped+' skipped'):'unreadable';row.appendChild(s);document.getElementById('listrows').appendChild(row);});
+(d.lists||[]).forEach(function(l){var row=document.createElement('div');row.className='lrow';var n=document.createElement('span');n.className='lname';n.textContent=l.title||l.name;row.appendChild(n);var s=document.createElement('span');s.className='lstat';var st='unreadable';if(l.ok){st=l.rules+' basic rules, '+l.skipped+' advanced lines';if(l.starter)st+=' (bundled starter - update for full coverage)';else if(l.updated)st+=' \u00B7 updated '+l.updated+(l.version?' \u00B7 v'+l.version:'');}if(l.status&&l.status.indexOf('error:')===0)st+=' \u00B7 update failed, keeping last good copy';s.textContent=st;row.appendChild(s);document.getElementById('listrows').appendChild(row);});var ub=document.getElementById('updatelists');if(ub)ub.onclick=function(){rbIpc('updatelists');ub.textContent='Updating\u2026';};
 [['history','History'],['downloads','Downloads list'],['favicons','Favicon cache']].forEach(function(p){var b=opt(p[1],false);b.onclick=function(){rbIpc('cleardata\t'+p[0]);};document.getElementById('clears').appendChild(b);});
 document.getElementById('about').innerHTML='RustBrave <b>v'+d.version+'</b> &middot; engine <b>'+d.engine_name+'</b> &middot; executable <b>'+d.exe+'</b>';}
 window.rbSettingsData=function(d){render(d);};
@@ -3385,6 +3493,7 @@ stat('cosmetic filters applied',d.cosmetic||0);
 if(d.yt)stat('YouTube ad placements stripped',d.yt);
 if(d.recent&&d.recent.length){var rh=document.createElement('div');rh.className='snote';rh.textContent='Recently blocked:';p.appendChild(rh);d.recent.forEach(function(r){var row=document.createElement('div');row.className='sev';row.textContent=r.h+' \u00B7 '+r.t+' \u00B7 '+r.s;p.appendChild(row);});}
 var tot=document.createElement('div');tot.className='snote';tot.textContent=d.total+' verified network blocks all time ('+(d.session||0)+' this session). Per-page counts include only blocks attributable to this page.';p.appendChild(tot);
+if(d.lists_text){var lt=document.createElement('div');lt.className='snote';lt.textContent='Lists: '+d.lists_text;p.appendChild(lt);}
 if(d.jserr){var je=document.createElement('div');je.className='snote';je.textContent='Page script errors seen: '+d.jserr+' (diagnostics)';p.appendChild(je);}
 if(!d.on){var off=document.createElement('div');off.className='snote';off.textContent='The blocker is off - turn it on in Settings.';p.appendChild(off);}
 var note=document.createElement('div');note.className='snote';note.textContent='If this site seems broken, try Shields down.';p.appendChild(note);
@@ -3498,6 +3607,7 @@ stat('cosmetic filters applied',d.cosmetic||0);
 if(d.yt)stat('YouTube ad placements stripped',d.yt);
 if(d.recent&&d.recent.length){var rh=document.createElement('div');rh.className='snote';rh.textContent='Recently blocked:';p.appendChild(rh);d.recent.forEach(function(r){var row=document.createElement('div');row.className='sev';row.textContent=r.h+' \u00B7 '+r.t+' \u00B7 '+r.s;p.appendChild(row);});}
 var tot=document.createElement('div');tot.className='snote';tot.textContent=d.total+' verified network blocks all time ('+(d.session||0)+' this session). Per-page counts include only blocks attributable to this page.';p.appendChild(tot);
+if(d.lists_text){var lt=document.createElement('div');lt.className='snote';lt.textContent='Lists: '+d.lists_text;p.appendChild(lt);}
 if(d.jserr){var je=document.createElement('div');je.className='snote';je.textContent='Page script errors seen: '+d.jserr+' (diagnostics)';p.appendChild(je);}
 if(!d.on){var off=document.createElement('div');off.className='snote';off.textContent='The blocker is off - turn it on in Settings.';p.appendChild(off);}
 var note=document.createElement('div');note.className='snote';note.textContent='If this site seems broken, try Shields down.';p.appendChild(note);
