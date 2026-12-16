@@ -10,67 +10,104 @@
 system WebView2 engine. No bundled Chromium, no telemetry, no account.</p>
 
 <p align="center">
-  <a href="../../releases/latest/download/rustbravesetup.exe"><img src="https://img.shields.io/badge/download-v2.0.0-ff7a29" alt="Download v2.0.0"></a>
-  <a href="https://github.com/Sivxy12211/RustBrave/actions/workflows/ci.yml"><img src="https://github.com/Sivxy12211/RustBrave/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2011-lightgrey" alt="Platform">
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License"></a>
+  <a href="../../releases/latest/download/rustbravesetup.exe"><img src="https://img.shields.io/badge/download-v2.0.0-ff7a29?style=for-the-badge" alt="Download v2.0.0"></a>
 </p>
-
-<p align="center"><a href="../../releases/latest/download/rustbravesetup.exe"><b>Download rustbravesetup.exe</b></a> — per-user install, no administrator rights. Requires the Microsoft Edge WebView2 Runtime (preinstalled on Windows 11).</p>
 
 <p align="center">
-  <img src="assets/rustbrave-preview.png" alt="RustBrave New Tab" width="720">
+  <a href="https://github.com/Sivxy12211/RustBrave/actions/workflows/ci.yml"><img src="https://github.com/Sivxy12211/RustBrave/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue" alt="Platform">
+  <img src="https://img.shields.io/badge/binary-~5%20MB-success" alt="Binary Size">
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow" alt="License"></a>
+  <a href="../../releases"><img src="https://img.shields.io/github/v/release/Sivxy12211/RustBrave" alt="Latest Release"></a>
 </p>
 
-## Features
+<p align="center">
+  <img src="assets/rustbrave-preview.png" alt="RustBrave New Tab" width="800">
+</p>
 
-- **Shields ad blocking** — Brave's `adblock-rust` engine with full EasyList +
-  EasyPrivacy (auto-updated from easylist.to, verified before install), enforced at
-  WebView2's native `WebResourceRequested` interception (full URL, resource type,
-  initiating tab) with the loopback proxy as a second layer. Per-site toggle in the
-  Shields panel, which shows only verified counts: network blocks, cosmetic rules
-  applied, YouTube strips, and the recently blocked domains with reasons.
-- **YouTube without the ads** — in-stream ad placements stripped from player responses
-  (embedded response + fetch/XHR), gated by the same Shields state and counted when
-  they actually happen.
-- **Media controls** — speaker indicator on playing tabs (click to mute), plus a
-  transient media popover with play/pause, volume and title.
-- **Calls built in** — WebView2-native microphone/camera prompts and the native
-  screen-share picker (Window / Entire Screen).
-- **Clean chrome** — light & dark themes that follow Windows, a full settings page,
-  incognito tabs, downloads with a dangerous-file hold, favicons cached for offline use.
-- **Your New Tab** — the Ember Ink start page with a persistent shortcut grid: add,
-  edit, reorder (buttons or drag) and remove up to 12 shortcuts, with a 5-second undo
-  and duplicate/invalid-URL checks. Optional custom wallpaper (downscaled and re-encoded
-  in the browser, stored only in the local data folder, never shown in private tabs).
-  Recent sites and bookmark chips carry favicons.
-- **Keyboard-first** — Ctrl+L / Ctrl+F / Ctrl+T / Ctrl+W / Ctrl+Tab, Ctrl+wheel zoom.
+## ✨ Why RustBrave?
 
-Honest limits are documented in [spec/SPEC.md](spec/SPEC.md) and in
-[docs/REDESIGN-2026-12-16-REPORT.md](docs/REDESIGN-2026-12-16-REPORT.md) (e.g. the
-proxy layer still cannot attribute HTTPS CONNECT tunnels to a page, scriptlets are
-deliberately not executed, some YouTube placements are server-side, and private tabs
-share the network session with normal tabs — bookmarks, downloads and the Shields
-counter are shared on purpose, and the Settings page says so).
+- 🛡️ **Shields adblocking** — Brave's `adblock-rust` engine with EasyList + EasyPrivacy, enforced at the network layer before ads ever load.
+- 📺 **Ad-free YouTube** — in-stream ad placements are stripped natively from player responses.
+- 🪶 **Featherweight** — a ~5 MB installer over the WebView2 runtime already on your PC. No bundled Chromium.
+- 🎨 **Yours** — New Tab shortcut tiles (drag to reorder, 5-second undo) and custom wallpapers.
+- 🔒 **Private by default** — zero telemetry. Your profile lives in your AppData, not on a server.
+- ⌨️ **Fast hands** — the keyboard shortcuts you already know: `Ctrl+L`, `Ctrl+T`, `Ctrl+Tab`, `Ctrl+F`, and friends.
 
-## Build from source
+## 🤔 Why you should use RustBrave
+
+- You want a browser that **blocks ads before they download**, not one that hides them after.
+- You want a **small, native binary** instead of a 300 MB Chromium fork updating in the background.
+- You're on **Windows 10/11** and want something that starts instantly and stays out of your way.
+- You read [spec/SPEC.md](spec/SPEC.md) and like a project that documents exactly what its Shields do and don't do.
+
+## 🙅 Why you shouldn't (yet)
+
+Honesty is part of the project. RustBrave is **not** a replacement for a mature browser if you need:
+
+- **Extension support** — there is no extension system. If uBlock Origin's full rule language, scripting applets, or dynamic filtering is essential to you, stay on Firefox + uBlock Origin or Brave.
+- **Cross-platform** — Windows only, by design.
+- **Sync and accounts** — no sync engine, no cloud. Your data is local, full stop.
+- **Battle-tested authenticated-site coverage** — Google account flows (Gmail, Classroom, Docs, Meet), Discord, ChatGPT, Gemini, and Microsoft 365 work in testing but have **not been systematically verified** behind login. See [docs/COMPAT-2026-12-16.md](docs/COMPAT-2026-12-16.md).
+- **Fingerprinting protection or cookie management** — Shields currently covers network + cosmetic blocking; see the [Roadmap](#️-roadmap).
+
+## 📦 Install
+
+**Download:** grab [rustbravesetup.exe](../../releases/latest/download/rustbravesetup.exe) from Releases — per-user install, no administrator rights. Requires the Microsoft Edge WebView2 Runtime (pre-installed on Windows 11). Verify your download against the published `.sha256` file.
+
+**Upgrading from v1?** Your history, bookmarks, and settings migrate automatically on first launch.
+
+**Build from source:**
 
 ```powershell
-cargo build --release                 # target\release\rustbrave.exe (+ rustbrave-gui.exe launcher)
-pwsh tools\build-setup.ps1            # dist\rustbravesetup.exe (branded installer)
+cargo build --release
+pwsh tools/build-setup.ps1   # produces dist/rustbravesetup.exe
 ```
 
-Requires a Rust MSVC toolchain and the Windows SDK (used only to embed the app icon /
-version info; the build continues without it). `cargo test` runs the unit suite;
-`rust-anything spec check .` runs the approved-case gate (see `spec/`).
+Requires Rust 1.75+ (MSVC) and the Windows SDK.
 
-## Credits
+## 📚 Documentation
 
-Built on [wry](https://github.com/tauri-apps/wry) + [tao](https://github.com/tauri-apps/tao)
-over the system WebView2 runtime, with Brave's
-[adblock-rust](https://github.com/brave/adblock-rust) engine. Not affiliated with
-Brave Software, Microsoft, or the Chromium project.
+| Doc | What's in it |
+| --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How the shell, WebView2, engine, and proxy fit together |
+| [spec/SPEC.md](spec/SPEC.md) | The behavioral specification and its test gate |
+| [CHANGELOG.md](CHANGELOG.md) | Every release, Keep a Changelog format |
+| [docs/](docs/) | Design notes, audits, and compatibility reports |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
+| [SECURITY.md](SECURITY.md) | How to report a vulnerability |
 
-## License
+## ⌨️ Keyboard shortcuts
 
-MIT — see [LICENSE](LICENSE).
+| Key | Action |
+| --- | --- |
+| `Ctrl + L` | Focus URL / search bar |
+| `Ctrl + T` / `Ctrl + Shift + T` | New tab / reopen closed tab |
+| `Ctrl + W` | Close tab |
+| `Ctrl + Tab` / `Ctrl + Shift + Tab` | Next / previous tab |
+| `Ctrl + F` | Find in page |
+| `Ctrl + H` | History & bookmarks panel |
+| `Ctrl + ,` | Settings |
+| `Ctrl + +/-` | Zoom in / out |
+
+## 🗺️ Roadmap
+
+Where RustBrave is and where it's going — stated plainly:
+
+- **Done** — network + cosmetic blocking, YouTube ad stripping, New Tab personalization, profile hardening, popup-to-tab routing.
+- **Next** — broader authenticated-site compatibility testing; cookie and storage controls behind Shields; fingerprinting resistance research; CNAME-based tracker detection.
+- **Not planned** — extensions, sync, accounts, non-Windows platforms.
+
+*(Not a promise calendar — a direction. Feature requests go in [Issues](../../issues).)*
+
+## 🤝 Contributing
+
+PRs welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) first. Every change must pass `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and the UI/spec verification suites (CI enforces all of it).
+
+## 📄 License
+
+MIT — see [LICENSE](LICENSE). RustBrave is an independent project and is not affiliated with Brave Software, Microsoft, or the Chromium project.
+
+---
+
+<p align="center"><i>If RustBrave saved you RAM, a star helps others find it. ⭐</i></p>

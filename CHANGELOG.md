@@ -3,7 +3,9 @@
 All notable changes to RustBrave are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ISO dates.
 
-## [2.0.0] — 2026-12-16
+## [Unreleased]
+
+## [2.0.0] - 2026-12-16
 
 The 2.0 release hardens how and where blocking decisions are made, fixes the
 WebView2 profile location, and makes the New Tab yours: persistent shortcuts
