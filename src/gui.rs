@@ -889,16 +889,29 @@ impl App {
         let bounds = (0.0, chrome_h, w, h);
         // Incognito new-tab pages show no bookmarks, shortcuts or
         // recent-site chips: the normal profile's lists must not leak
-        // into a private context.
+        // into a private context. The custom wallpaper is personal too,
+        // so it is omitted there.
+        let wallpaper = if incognito {
+            None
+        } else {
+            wallpaper_data_url()
+        };
         let html = if incognito {
             newtab_html(
                 &Store::load(&PathBuf::from("")),
                 self.theme,
                 &HashMap::new(),
                 true,
+                None,
             )
         } else {
-            newtab_html(&self.store, self.theme, &self.favicons, false)
+            newtab_html(
+                &self.store,
+                self.theme,
+                &self.favicons,
+                false,
+                wallpaper.as_deref(),
+            )
         };
         let Some(window) = self.window.as_ref() else {
             return;
@@ -1663,6 +1676,22 @@ impl App {
                 }
                 false
             }
+            "setwallpaper" => {
+                let from_settings =
+                    matches!(from, Source::Tab(id) if self.tab(id).is_some_and(|t| t.is_settings));
+                if from_settings {
+                    self.apply_wallpaper(rest);
+                }
+                false
+            }
+            "clearwallpaper" => {
+                let from_settings =
+                    matches!(from, Source::Tab(id) if self.tab(id).is_some_and(|t| t.is_settings));
+                if from_settings {
+                    self.clear_wallpaper();
+                }
+                false
+            }
             "topadd" | "topedit" | "topremove" | "topundo" | "topmove" => {
                 // Shortcut mutations come only from a normal New Tab page.
                 // Any web page can post IPC, so this gate is load-bearing:
@@ -1949,6 +1978,7 @@ impl App {
     /// tab always agree.
     fn refresh_newtabs(&self) {
         let payload = js_json(&self.shortcut_payload());
+        let wallpaper = js_json(&wallpaper_data_url());
         for tab in &self.tabs {
             if tab.is_newtab
                 && !tab.is_settings
@@ -1956,7 +1986,8 @@ impl App {
                 && let Some(view) = &tab.view
             {
                 let _ = view.evaluate_script(&format!(
-                    "if(window.rbTopRender)window.rbTopRender({payload});"
+                    "if(window.rbWallpaper)window.rbWallpaper({wallpaper});\
+                     if(window.rbTopRender)window.rbTopRender({payload});"
                 ));
             }
         }
@@ -2202,6 +2233,48 @@ impl App {
         settings.suggest_remote = self.suggest_remote;
         let _ = settings.save_default();
         self.refresh_chrome();
+        self.update_settings_pages();
+    }
+
+    /// Save a New Tab wallpaper sent by the Settings page. The page has
+    /// already downscaled and re-encoded the pick to JPEG; the native
+    /// side still verifies the prefix, the base64 payload, the JPEG magic
+    /// and a hard 2 MiB cap before writing anything.
+    fn apply_wallpaper(&mut self, data_url: &str) {
+        const PREFIX: &str = "data:image/jpeg;base64,";
+        let Some(encoded) = data_url.trim().strip_prefix(PREFIX) else {
+            return;
+        };
+        let Some(bytes) = favicon::base64_decode(encoded) else {
+            return;
+        };
+        if bytes.is_empty()
+            || bytes.len() > 2 * 1024 * 1024
+            || !bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        {
+            return;
+        }
+        let path = crate::store::wallpaper_path();
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let tmp = path.with_extension("jpg.tmp");
+        if std::fs::write(&tmp, &bytes).is_err() {
+            return;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        self.refresh_newtabs();
+        self.update_settings_pages();
+    }
+
+    fn clear_wallpaper(&mut self) {
+        let _ = std::fs::remove_file(crate::store::wallpaper_path());
+        self.refresh_newtabs();
         self.update_settings_pages();
     }
 
@@ -2953,7 +3026,14 @@ impl App {
                 .bookmarks
                 .iter()
                 .rev()
-                .map(|b| serde_json::json!({"t": b.title, "u": b.url}))
+                .map(|b| {
+                    let host = favicon::keyed_host(&b.url);
+                    serde_json::json!({
+                        "t": b.title,
+                        "u": b.url,
+                        "f": self.favicons.get(&host).cloned().unwrap_or_default(),
+                    })
+                })
                 .collect();
             let history: Vec<serde_json::Value> = self
                 .store
@@ -2961,7 +3041,14 @@ impl App {
                 .iter()
                 .rev()
                 .take(50)
-                .map(|h| serde_json::json!({"t": h.title, "u": h.url}))
+                .map(|h| {
+                    let host = favicon::keyed_host(&h.url);
+                    serde_json::json!({
+                        "t": h.title,
+                        "u": h.url,
+                        "f": self.favicons.get(&host).cloned().unwrap_or_default(),
+                    })
+                })
                 .collect();
             let payload = serde_json::json!({"bookmarks": bookmarks, "history": history});
             panel_scripts.push(format!("window.rbHistory({});", js_json(&payload)));
@@ -3496,13 +3583,22 @@ fn newtab_html(
     theme: &str,
     favicons: &HashMap<String, String>,
     incognito: bool,
+    wallpaper: Option<&str>,
 ) -> String {
     let (bookmarks, tops, shortcuts) = newtab_payload(store, favicons, incognito);
     let mut html = String::from("<!doctype html><html lang=\"en\" data-theme=\"");
     html.push_str(theme);
     html.push_str("\"><head><meta charset=\"utf-8\">");
     html.push_str(NEWTAB_CSS);
-    html.push_str("</head><body>");
+    html.push_str("</head><body");
+    if let Some(url) = wallpaper {
+        // Base64 never contains a quote or a closing parenthesis, so the
+        // URL is safe in both the attribute and url().
+        html.push_str(" class=\"has-wall\" style=\"--nt-wall:url(");
+        html.push_str(url);
+        html.push_str(")\"");
+    }
+    html.push('>');
     html.push_str(&format!(
         "<img class=\"logo\" src=\"{}\" alt=\"RustBrave logo\">",
         logo_data_uri()
@@ -3518,6 +3614,26 @@ fn newtab_html(
     html.push_str(NEWTAB_TAIL);
     html.push_str("</script></body></html>");
     html
+}
+
+/// The saved wallpaper as a data URL, or None when missing, unreadable,
+/// oversized or not JPEG. Called when a New Tab is built and whenever
+/// the wallpaper changes.
+fn wallpaper_data_url() -> Option<String> {
+    wallpaper_data_url_at(&crate::store::wallpaper_path())
+}
+
+/// Validation for `wallpaper_data_url`, split out so tests can use a
+/// sandbox path instead of the real data dir.
+fn wallpaper_data_url_at(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 3 || bytes.len() > 2 * 1024 * 1024 || !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return None;
+    }
+    Some(format!(
+        "data:image/jpeg;base64,{}",
+        favicon::base64_encode(&bytes)
+    ))
 }
 
 /// Bookmark, recent-site and shortcut data for the New Tab.
@@ -3543,7 +3659,14 @@ fn newtab_payload(
         .iter()
         .rev()
         .take(24)
-        .map(|b| serde_json::json!({"t": b.title, "u": b.url}))
+        .map(|b| {
+            let host = favicon::keyed_host(&b.url);
+            serde_json::json!({
+                "t": b.title,
+                "u": b.url,
+                "f": favicons.get(&host).cloned().unwrap_or_default(),
+            })
+        })
         .collect();
     // Recent sites: most recent distinct hosts from history, with
     // their cached favicons when available.
@@ -3713,6 +3836,7 @@ fn settings_payload(app: &App) -> serde_json::Value {
         "blocker_on": blocker_on,
         "blocked_total": blocked_total,
         "suggest_remote": app.suggest_remote,
+        "wallpaper": crate::store::wallpaper_path().exists(),
         "diag": diagnostics_text(app),
     })
 }
@@ -3881,11 +4005,34 @@ mod tests {
         assert!(b.is_empty() && t.is_empty() && s.is_empty());
         // Defence in depth: even if a caller one day passes the real
         // store, a private New Tab must not carry profile URLs.
-        let html = super::newtab_html(&store, "dark", &favicons, true);
+        let html = super::newtab_html(&store, "dark", &favicons, true, None);
         assert!(!html.contains("bm.example"));
         assert!(!html.contains("recent.example"));
         assert!(!html.contains("shortcut.example"));
         assert!(html.contains("var S=[]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_data_url_rejects_invalid_files() {
+        let dir = test_dir("wallpaper");
+        let path = dir.join("wallpaper.jpg");
+        // Missing file.
+        assert!(super::wallpaper_data_url_at(&path).is_none());
+        // Not JPEG.
+        std::fs::write(&path, b"PNG-not-really").unwrap();
+        assert!(super::wallpaper_data_url_at(&path).is_none());
+        // A real JPEG header round-trips into a data URL.
+        std::fs::write(&path, [0xFFu8, 0xD8, 0xFF, 0xE0, 0x42]).unwrap();
+        let url = super::wallpaper_data_url_at(&path).unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+        // An oversized payload is refused.
+        let big: Vec<u8> = [0xFF, 0xD8, 0xFF]
+            .into_iter()
+            .chain(std::iter::repeat_n(0, 2 * 1024 * 1024 + 1))
+            .collect();
+        std::fs::write(&path, big).unwrap();
+        assert!(super::wallpaper_data_url_at(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

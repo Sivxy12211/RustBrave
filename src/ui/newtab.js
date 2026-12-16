@@ -54,7 +54,7 @@ function renderChips(){
  var b=B||[],t=(INC?[]:(T||[]));
  bkLbl.hidden=!b.length;marksEl.hidden=!b.length;
  rcLbl.hidden=!t.length;recentEl.hidden=!t.length;
- b.forEach(function(x,i){var btn=el('button','mark',x.t||x.u);btn.type='button';btn.style.animationDelay=(i*24)+'ms';btn.onclick=function(){rbIpc('go\t'+x.u);};marksEl.appendChild(btn);});
+ b.forEach(function(x,i){var btn=el('button','mark');btn.type='button';btn.style.animationDelay=(i*24)+'ms';btn.onclick=function(){rbIpc('go\t'+x.u);};if(x.f){var img=document.createElement('img');img.src=x.f;img.alt='';img.draggable=false;img.className='chipico';btn.appendChild(img);}btn.appendChild(el('span',null,x.t||x.u));marksEl.appendChild(btn);});
  t.forEach(function(x,i){var btn=el('button','mark mark-recent');btn.type='button';btn.style.animationDelay=(i*24)+'ms';btn.onclick=function(){rbIpc('go\t'+x.u);};if(x.f){var img=document.createElement('img');img.src=x.f;img.alt='';img.draggable=false;img.className='chipico';btn.appendChild(img);}btn.appendChild(el('span',null,x.t||x.u));recentEl.appendChild(btn);});
 }
 function startAdd(){lastFocus=document.activeElement;editing=-1;mTitle.textContent='Add site';mName.value='';mUrl.value='';showErr('');modal.hidden=false;setTimeout(function(){mUrl.focus();},20);}
@@ -77,4 +77,6 @@ window.rbTopRender=function(list){S=list||[];renderTops();};
 window.rbTopError=function(msg){showErr(msg);};
 window.rbTopSaved=function(){closeModal();};
 window.rbTopToast=function(msg,data){rbToast(msg,data);};
+window.rbWallpaper=function(u){var b=document.body;if(!u){b.classList.remove('has-wall');b.style.removeProperty('--nt-wall');return;}b.style.setProperty('--nt-wall','url('+u+')');b.classList.add('has-wall');};
+if(INC){var inn=document.getElementById('incnote');if(inn)inn.hidden=false;}
 renderTops();renderChips();

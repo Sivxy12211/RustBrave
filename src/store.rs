@@ -346,6 +346,13 @@ pub fn data_dir() -> PathBuf {
     std::env::temp_dir().join("rustbrave")
 }
 
+/// The optional New Tab wallpaper. Always JPEG (the Settings page
+/// re-encodes the user's pick in a canvas) and capped by the receiver at
+/// 2 MiB. Absence of the file means no wallpaper.
+pub fn wallpaper_path() -> PathBuf {
+    data_dir().join("wallpaper.jpg")
+}
+
 /// The one WebView2 user data folder for this data dir. Keeping it in
 /// the app data tree means reinstall/update/rebuild cannot change the
 /// profile and uninstall does not delete cookies by accident.
