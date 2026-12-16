@@ -887,16 +887,18 @@ impl App {
         let (w, h) = self.phys_size;
         let chrome_h = self.chrome_h_phys();
         let bounds = (0.0, chrome_h, w, h);
-        // Incognito new-tab pages show no bookmark chips: the normal
-        // profile's list must not leak into a private context.
+        // Incognito new-tab pages show no bookmarks, shortcuts or
+        // recent-site chips: the normal profile's lists must not leak
+        // into a private context.
         let html = if incognito {
             newtab_html(
                 &Store::load(&PathBuf::from("")),
                 self.theme,
                 &HashMap::new(),
+                true,
             )
         } else {
-            newtab_html(&self.store, self.theme, &self.favicons)
+            newtab_html(&self.store, self.theme, &self.favicons, false)
         };
         let Some(window) = self.window.as_ref() else {
             return;
@@ -1177,6 +1179,8 @@ impl App {
             UserEvent::FaviconStored { host, uri } => {
                 self.favicons.insert(host, uri);
                 self.refresh_chrome();
+                // A shortcut tile may have been waiting for this icon.
+                self.refresh_newtabs();
                 false
             }
             UserEvent::OpenInNewTab { url } => {
@@ -1659,6 +1663,19 @@ impl App {
                 }
                 false
             }
+            "topadd" | "topedit" | "topremove" | "topundo" | "topmove" => {
+                // Shortcut mutations come only from a normal New Tab page.
+                // Any web page can post IPC, so this gate is load-bearing:
+                // without it a page could rewrite the user's shortcuts.
+                if let Source::Tab(id) = from
+                    && self
+                        .tab(id)
+                        .is_some_and(|t| t.is_newtab && !t.is_settings && !t.is_incognito)
+                {
+                    self.on_shortcut_cmd(id, cmd, rest);
+                }
+                false
+            }
             _ => {
                 if !matches!(from, Source::Chrome | Source::Panel) {
                     return false;
@@ -1818,6 +1835,146 @@ impl App {
         if changed {
             self.refresh_chrome();
         }
+    }
+
+    /// Shortcut mutation from a New Tab page. Errors stay in the
+    /// Add/Edit dialog; success re-renders every open New Tab so two
+    /// tabs never disagree about the shortcut list.
+    fn on_shortcut_cmd(&mut self, id: u64, cmd: &str, rest: &str) {
+        match cmd {
+            "topadd" | "topedit" => {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(rest) else {
+                    return;
+                };
+                let title = value.get("t").and_then(|v| v.as_str()).unwrap_or("");
+                let url = value.get("u").and_then(|v| v.as_str()).unwrap_or("");
+                let result: Result<usize, crate::store::ShortcutError> = if cmd == "topadd" {
+                    self.store.add_shortcut(title, url)
+                } else {
+                    let Some(index) = value
+                        .get("i")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|i| usize::try_from(i).ok())
+                    else {
+                        return;
+                    };
+                    self.store
+                        .update_shortcut(index, title, url)
+                        .map(|()| index)
+                };
+                match result {
+                    Ok(index) => {
+                        self.refresh_newtabs();
+                        self.eval_tab(id, "if(window.rbTopSaved)window.rbTopSaved();");
+                        if let Some(shortcut) = self.store.shortcuts.get(index) {
+                            let url = shortcut.url.clone();
+                            self.spawn_shortcut_favicon(&url);
+                        }
+                    }
+                    Err(error) => self.eval_tab(
+                        id,
+                        &format!(
+                            "if(window.rbTopError)window.rbTopError({});",
+                            js_json(&shortcut_error_text(error))
+                        ),
+                    ),
+                }
+            }
+            "topremove" => {
+                let Ok(index) = rest.trim().parse::<usize>() else {
+                    return;
+                };
+                let Some(removed) = self.store.remove_shortcut(index) else {
+                    return;
+                };
+                self.refresh_newtabs();
+                // Undo carries the removed entry and its old slot; the
+                // toast text is informational only.
+                let undo = serde_json::json!({
+                    "i": index,
+                    "t": removed.title,
+                    "u": removed.url,
+                });
+                self.eval_tab(
+                    id,
+                    &format!(
+                        "if(window.rbTopToast)window.rbTopToast({}, {});",
+                        js_json(&format!("Removed {}", removed.title)),
+                        js_json(&undo)
+                    ),
+                );
+            }
+            "topundo" => {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(rest) else {
+                    return;
+                };
+                let (Some(index), Some(title), Some(url)) = (
+                    value.get("i").and_then(|v| v.as_u64()),
+                    value.get("t").and_then(|v| v.as_str()),
+                    value.get("u").and_then(|v| v.as_str()),
+                ) else {
+                    return;
+                };
+                match self.store.restore_shortcut(index as usize, title, url) {
+                    Ok(_) => self.refresh_newtabs(),
+                    Err(error) => self.eval_tab(
+                        id,
+                        &format!(
+                            "if(window.rbTopToast)window.rbTopToast({}, null);",
+                            js_json(&shortcut_error_text(error))
+                        ),
+                    ),
+                }
+            }
+            "topmove" => {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(rest) else {
+                    return;
+                };
+                let (Some(from), Some(to)) = (
+                    value.get("from").and_then(|v| v.as_u64()),
+                    value.get("to").and_then(|v| v.as_u64()),
+                ) else {
+                    return;
+                };
+                if self.store.move_shortcut(from as usize, to as usize) {
+                    self.refresh_newtabs();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Push the saved shortcut list into every open, non-private New
+    /// Tab. Icons come from the same cache as tabs, so a tile and its
+    /// tab always agree.
+    fn refresh_newtabs(&self) {
+        let payload = js_json(&self.shortcut_payload());
+        for tab in &self.tabs {
+            if tab.is_newtab
+                && !tab.is_settings
+                && !tab.is_incognito
+                && let Some(view) = &tab.view
+            {
+                let _ = view.evaluate_script(&format!(
+                    "if(window.rbTopRender)window.rbTopRender({payload});"
+                ));
+            }
+        }
+    }
+
+    fn shortcut_payload(&self) -> Vec<serde_json::Value> {
+        self.store
+            .shortcuts
+            .iter()
+            .map(|shortcut| {
+                let host = favicon::keyed_host(&shortcut.url);
+                serde_json::json!({
+                    "t": shortcut.title,
+                    "u": shortcut.url,
+                    "f": self.favicons.get(&host).cloned().unwrap_or_default(),
+                })
+            })
+            .collect()
     }
 
     /// Push blocker state into the page: cosmetic hide selectors for
@@ -2642,6 +2799,41 @@ impl App {
         });
     }
 
+    /// Best-effort favicon for a newly added shortcut the user has not
+    /// visited yet: one HTTPS `/favicon.ico` fetch through the same
+    /// cache, size cap and rate limit as a visited site. Failures leave
+    /// the letter tile; nothing is fetched twice within an hour.
+    fn spawn_shortcut_favicon(&mut self, url: &str) {
+        let host = favicon::keyed_host(url);
+        if host.is_empty()
+            || self.favicons.contains_key(&host)
+            || favicon::cached_file(&host).is_some()
+        {
+            return;
+        }
+        let now = unix_secs();
+        if let Some(last) = self.fav_attempts.get(&host)
+            && now.saturating_sub(*last) < 3600
+        {
+            return;
+        }
+        self.fav_attempts.insert(host.clone(), now);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let candidates = [format!("https://{host}/favicon.ico")];
+            let Some((ext, bytes)) = favicon::fetch_icon_candidates(&candidates) else {
+                return;
+            };
+            favicon::store_bytes(&host, &ext, &bytes);
+            let uri = format!(
+                "data:{};base64,{}",
+                favicon::ext_mime(&ext),
+                favicon::base64_encode(&bytes)
+            );
+            let _ = proxy.send_event(UserEvent::FaviconStored { host, uri });
+        });
+    }
+
     /// Data URI for a tab's favicon: in-memory map, else the disk
     /// cache, else `None` (tab shows the letter tile).
     fn tab_favicon(&self, tab: &Tab) -> Option<String> {
@@ -2671,6 +2863,14 @@ impl App {
 
     fn eval_active(&self, script: &str) {
         if let Some(tab) = self.active_tab()
+            && let Some(view) = &tab.view
+        {
+            let _ = view.evaluate_script(script);
+        }
+    }
+
+    fn eval_tab(&self, id: u64, script: &str) {
+        if let Some(tab) = self.tab(id)
             && let Some(view) = &tab.view
         {
             let _ = view.evaluate_script(script);
@@ -3291,7 +3491,52 @@ fn register_tab_filter(
     }
 }
 
-fn newtab_html(store: &Store, theme: &str, favicons: &HashMap<String, String>) -> String {
+fn newtab_html(
+    store: &Store,
+    theme: &str,
+    favicons: &HashMap<String, String>,
+    incognito: bool,
+) -> String {
+    let (bookmarks, tops, shortcuts) = newtab_payload(store, favicons, incognito);
+    let mut html = String::from("<!doctype html><html lang=\"en\" data-theme=\"");
+    html.push_str(theme);
+    html.push_str("\"><head><meta charset=\"utf-8\">");
+    html.push_str(NEWTAB_CSS);
+    html.push_str("</head><body>");
+    html.push_str(&format!(
+        "<img class=\"logo\" src=\"{}\" alt=\"RustBrave logo\">",
+        logo_data_uri()
+    ));
+    html.push_str(NEWTAB_BODY);
+    html.push_str("<script>window.rbInternal=true;var B=");
+    html.push_str(&js_json(&bookmarks));
+    html.push_str(";var T=");
+    html.push_str(&js_json(&tops));
+    html.push_str(";var S=");
+    html.push_str(&js_json(&shortcuts));
+    html.push_str(&format!(";var INC={};", u8::from(incognito)));
+    html.push_str(NEWTAB_TAIL);
+    html
+}
+
+/// Bookmark, recent-site and shortcut data for the New Tab.
+///
+/// Private windows return three empty lists regardless of the store
+/// passed in. The caller already loads an empty store for incognito;
+/// enforcing it here means a future caller cannot leak the profile's
+/// lists into a private window by forgetting one argument.
+fn newtab_payload(
+    store: &Store,
+    favicons: &HashMap<String, String>,
+    incognito: bool,
+) -> (
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+) {
+    if incognito {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let bookmarks: Vec<serde_json::Value> = store
         .bookmarks
         .iter()
@@ -3299,7 +3544,7 @@ fn newtab_html(store: &Store, theme: &str, favicons: &HashMap<String, String>) -
         .take(24)
         .map(|b| serde_json::json!({"t": b.title, "u": b.url}))
         .collect();
-    // Top sites: most recent distinct hosts from history, with
+    // Recent sites: most recent distinct hosts from history, with
     // their cached favicons when available.
     let mut seen_hosts = std::collections::HashSet::new();
     let mut tops: Vec<serde_json::Value> = Vec::new();
@@ -3322,22 +3567,34 @@ fn newtab_html(store: &Store, theme: &str, favicons: &HashMap<String, String>) -
             break;
         }
     }
-    let mut html = String::from("<!doctype html><html lang=\"en\" data-theme=\"");
-    html.push_str(theme);
-    html.push_str("\"><head><meta charset=\"utf-8\">");
-    html.push_str(NEWTAB_CSS);
-    html.push_str("</head><body>");
-    html.push_str(&format!(
-        "<img class=\"logo\" src=\"{}\" alt=\"RustBrave logo\">",
-        logo_data_uri()
-    ));
-    html.push_str(NEWTAB_BODY);
-    html.push_str("<script>window.rbInternal=true;var B=");
-    html.push_str(&js_json(&bookmarks));
-    html.push_str(";var T=");
-    html.push_str(&js_json(&tops));
-    html.push_str(NEWTAB_TAIL);
-    html
+    // User-managed shortcuts keep their saved order and never mix with
+    // the history-derived recent list.
+    let shortcuts: Vec<serde_json::Value> = store
+        .shortcuts
+        .iter()
+        .map(|s| {
+            let host = favicon::keyed_host(&s.url);
+            serde_json::json!({
+                "t": s.title,
+                "u": s.url,
+                "f": favicons.get(&host).cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    (bookmarks, tops, shortcuts)
+}
+
+/// One-line, user-facing reason a shortcut mutation was refused.
+fn shortcut_error_text(error: crate::store::ShortcutError) -> String {
+    use crate::store::{MAX_SHORTCUTS, ShortcutError};
+    match error {
+        ShortcutError::InvalidUrl => "Enter a web address such as example.com.".to_string(),
+        ShortcutError::Duplicate => "That site is already a shortcut.".to_string(),
+        ShortcutError::Full => {
+            format!("All {MAX_SHORTCUTS} shortcut slots are used. Remove one first.")
+        }
+        ShortcutError::NotFound => "That shortcut no longer exists.".to_string(),
+    }
 }
 
 /// One-line filter-list status for the Shields panel, e.g.
@@ -3589,15 +3846,79 @@ var rbWheelAcc=0,rbWheelTimer=0;
 document.addEventListener('wheel',function(e){try{if(!e.ctrlKey)return;e.preventDefault();rbWheelAcc+=e.deltaY;if(rbWheelTimer)clearTimeout(rbWheelTimer);rbWheelTimer=setTimeout(function(){var a=rbWheelAcc;rbWheelAcc=0;if(a<=-40)window.ipc.postMessage('key\tzoomin');else if(a>=40)window.ipc.postMessage('key\tzoomout');},120);}catch(x){}},{capture:true,passive:false});
 }catch(e){}"###;
 
-const NEWTAB_CSS: &str = r###"<style>:root{--nt-bg:#f6f2ea;--nt-fg:#201a15;--nt-dim:#6b6259;--nt-border:#e3dccd;--nt-hover:#f3eee3;--nt-card:#fffdf8;--nt-accent:#c14e08;--nt-accent-h:#a03f06;--nt-accent-a:#8a3605;--nt-accent-fg:#ffffff;--nt-focus:#c14e08}html[data-theme="dark"]{--nt-bg:#16130f;--nt-fg:#f2ead9;--nt-dim:#b3a893;--nt-border:#3d362c;--nt-hover:#2e2822;--nt-card:#262019;--nt-accent:#ff8a3d;--nt-accent-h:#ffa05e;--nt-accent-a:#ff8a3d;--nt-accent-fg:#2a1503;--nt-focus:#ff8a3d}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:var(--nt-bg);color:var(--nt-fg);display:flex;flex-direction:column;align-items:center;padding-top:15vh;transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:46px;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}.sub{color:var(--nt-dim);margin-bottom:28px}form{position:relative;display:flex;width:min(640px,84vw)}input{flex:1;height:48px;border-radius:24px;border:1px solid var(--nt-border);padding:0 20px;font-size:16px;font-family:inherit;outline:none;background:transparent;color:var(--nt-fg);transition:border-color .12s ease-out,box-shadow .12s ease-out,background-color .12s ease-out}input:focus{border-color:var(--nt-focus);background:var(--nt-card);box-shadow:0 1px 6px rgba(32,33,36,.18)}button.go{margin-left:10px;height:48px;padding:0 22px;border-radius:24px;border:none;background:var(--nt-accent);color:var(--nt-accent-fg);font-size:15px;cursor:pointer;transition:background-color .12s ease-out,transform .15s ease-out}button.go:hover{background:var(--nt-accent-h)}button.go:active{background:var(--nt-accent-a);transform:scale(.96)}#marks{margin-top:34px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;width:min(760px,90vw)}#tops{margin-top:14px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;width:min(760px,90vw)}.mark{border:1px solid var(--nt-border);background:var(--nt-card);box-shadow:0 1px 3px rgba(58,42,20,.08);border-radius:18px;padding:8px 16px;font-size:13px;cursor:pointer;color:var(--nt-fg);transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out;animation:markIn .22s ease-out both}.mark:hover{background:var(--nt-hover)}.mark:active{transform:scale(.96)}.mark:focus-visible,button.go:focus-visible,input:focus-visible{outline:2px solid var(--nt-focus);outline-offset:2px}@keyframes markIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.logo{width:112px;height:112px;object-fit:contain;margin-bottom:2px;animation:markIn .22s ease-out both}#suggest{position:absolute;left:0;right:0;top:calc(100% + 8px);background:var(--nt-card);border:1px solid var(--nt-border);border-radius:14px;box-shadow:0 12px 32px rgba(58,42,20,.16);padding:6px;z-index:20;max-height:330px;overflow-y:auto;box-sizing:border-box;text-align:left}
+const NEWTAB_CSS: &str = r###"<style>:root{--nt-bg:#f6f2ea;--nt-fg:#201a15;--nt-dim:#6b6259;--nt-border:#e3dccd;--nt-hover:#f3eee3;--nt-card:#fffdf8;--nt-accent:#c14e08;--nt-accent-h:#a03f06;--nt-accent-a:#8a3605;--nt-accent-fg:#ffffff;--nt-focus:#c14e08;--nt-ring:rgba(193,78,8,.22)}html[data-theme="dark"]{--nt-bg:#16130f;--nt-fg:#f2ead9;--nt-dim:#b3a893;--nt-border:#3d362c;--nt-hover:#2e2822;--nt-card:#262019;--nt-accent:#ff8a3d;--nt-accent-h:#ffa05e;--nt-accent-a:#ff8a3d;--nt-accent-fg:#2a1503;--nt-focus:#ff8a3d;--nt-ring:rgba(255,138,61,.28)}
+body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:var(--nt-bg);color:var(--nt-fg);display:flex;flex-direction:column;align-items:center;padding:11vh 16px 48px;box-sizing:border-box;min-height:100vh;transition:background-color .2s ease-out,color .2s ease-out}
+h1{font-size:44px;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}
+.sub{color:var(--nt-dim);margin-bottom:26px;font-size:14px}
+.logo{width:104px;height:104px;object-fit:contain;margin-bottom:2px;animation:markIn .22s ease-out both}
+form{position:relative;display:flex;width:min(640px,84vw)}
+input#q{flex:1;height:48px;border-radius:24px;border:1px solid var(--nt-border);padding:0 20px;font-size:16px;font-family:inherit;outline:none;background:transparent;color:var(--nt-fg);transition:border-color .12s ease-out,box-shadow .12s ease-out,background-color .12s ease-out}
+input#q:focus{border-color:var(--nt-focus);background:var(--nt-card);box-shadow:0 1px 6px rgba(32,33,36,.18)}
+button.go{margin-left:10px;height:48px;padding:0 22px;border-radius:24px;border:none;background:var(--nt-accent);color:var(--nt-accent-fg);font-size:15px;font-family:inherit;cursor:pointer;transition:background-color .12s ease-out,transform .15s ease-out}
+button.go:hover{background:var(--nt-accent-h)}
+button.go:active{background:var(--nt-accent-a);transform:scale(.96)}
+#suggest{position:absolute;left:0;right:0;top:calc(100% + 8px);background:var(--nt-card);border:1px solid var(--nt-border);border-radius:14px;box-shadow:0 12px 32px rgba(58,42,20,.16);padding:6px;z-index:20;max-height:330px;overflow-y:auto;box-sizing:border-box;text-align:left}
 .sugg{display:flex;align-items:center;gap:10px;width:100%;border:none;background:transparent;padding:7px 9px;border-radius:9px;cursor:pointer;font-size:13px;color:var(--nt-fg);font-family:inherit;text-align:left}
 .sugg:hover{background:var(--nt-hover)}
 .sugg.sel{background:var(--nt-hover)}
 .sugg .sgt{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sugg .sgu{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--nt-dim)}
-@media (prefers-reduced-motion: reduce){button.go:active,.mark:active{transform:none}.mark,.logo{animation:none}}</style>"###;
+.sect{font-size:11px;font-weight:600;letter-spacing:.09em;text-transform:uppercase;color:var(--nt-dim);width:min(860px,92vw);margin:28px 0 10px;text-align:left}
+#tops{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px;width:min(860px,92vw)}
+.tilewrap{position:relative;min-width:0}
+.tile{display:flex;flex-direction:column;align-items:center;gap:9px;width:100%;padding:14px 6px 11px;border:1px solid transparent;border-radius:16px;background:transparent;color:var(--nt-fg);font-family:inherit;cursor:pointer;transition:background-color .13s ease-out,border-color .13s ease-out,box-shadow .13s ease-out,transform .13s ease-out;animation:markIn .22s ease-out both}
+.tile:hover{background:var(--nt-card);border-color:var(--nt-border);box-shadow:0 2px 10px rgba(58,42,20,.09)}
+.tile:active{transform:scale(.965)}
+.tile.dragging{opacity:.45}
+.tilewrap.drop .tile{border-color:var(--nt-focus);box-shadow:inset 0 0 0 2px var(--nt-focus)}
+.tile .ico{width:42px;height:42px;border-radius:13px;background:var(--nt-card);border:1px solid var(--nt-border);display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:600;box-sizing:border-box;pointer-events:none;overflow:hidden}
+img.ico{object-fit:contain;padding:8px}
+.ico.ph{background:hsl(var(--h),45%,91%);color:hsl(var(--h),55%,32%)}
+html[data-theme="dark"] .ico.ph{background:hsl(var(--h),30%,23%);color:hsl(var(--h),62%,78%)}
+.tile .lbl{font-size:12px;line-height:1.2;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}
+.tile-add{color:var(--nt-dim)}
+.tile-add .ico{border-style:dashed;color:var(--nt-dim);font-size:22px;line-height:1}
+.kebab{position:absolute;top:2px;right:2px;width:22px;height:22px;border-radius:7px;background:var(--nt-card);border:1px solid var(--nt-border);color:var(--nt-dim);font-size:14px;line-height:1;cursor:pointer;opacity:0;transition:opacity .12s ease-out,background-color .12s ease-out;padding:0}
+.tilewrap:hover .kebab,.tilewrap:focus-within .kebab,.kebab[aria-expanded="true"]{opacity:1}
+.kebab:hover{background:var(--nt-hover);color:var(--nt-fg)}
+.tmenu{position:absolute;top:26px;right:2px;z-index:30;min-width:136px;background:var(--nt-card);border:1px solid var(--nt-border);border-radius:11px;box-shadow:0 12px 30px rgba(58,42,20,.18);padding:5px}
+.tmi{display:block;width:100%;border:none;background:transparent;color:var(--nt-fg);font-family:inherit;font-size:12.5px;text-align:left;padding:7px 9px;border-radius:7px;cursor:pointer}
+.tmi:hover:not(:disabled){background:var(--nt-hover)}
+.tmi:disabled{opacity:.4;cursor:default}
+.tmi.danger{color:#b3261e}
+html[data-theme="dark"] .tmi.danger{color:#f28b82}
+#marks,#recent{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;width:min(860px,92vw)}
+.mark{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--nt-border);background:var(--nt-card);box-shadow:0 1px 3px rgba(58,42,20,.08);border-radius:14px;padding:7px 14px;font-size:12.5px;font-family:inherit;cursor:pointer;color:var(--nt-fg);transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out;animation:markIn .22s ease-out both}
+.mark:hover{background:var(--nt-hover)}
+.mark:active{transform:scale(.96)}
+.chipico{width:14px;height:14px;border-radius:3px;object-fit:contain}
+.modal{position:fixed;inset:0;background:rgba(20,14,8,.42);display:flex;align-items:center;justify-content:center;z-index:60;padding:20px;animation:fadeIn .14s ease-out}
+.modal[hidden]{display:none}
+.mcard{width:min(420px,92vw);background:var(--nt-card);border:1px solid var(--nt-border);border-radius:18px;box-shadow:0 30px 70px rgba(30,20,10,.35);padding:22px 22px 18px;box-sizing:border-box;text-align:left;animation:pop .18s ease-out}
+.mcard h3{margin:0 0 14px;font-size:17px}
+.mlabel{display:block;font-size:12px;font-weight:600;color:var(--nt-dim);margin:0 0 6px}
+.minput{width:100%;height:40px;border-radius:10px;border:1px solid var(--nt-border);background:var(--nt-bg);color:var(--nt-fg);font:inherit;font-size:14px;padding:0 12px;box-sizing:border-box;outline:none;margin-bottom:12px}
+.minput:focus{border-color:var(--nt-focus);box-shadow:0 0 0 3px var(--nt-ring)}
+.err{color:#b3261e;font-size:12.5px;margin:0 0 10px}
+html[data-theme="dark"] .err{color:#f28b82}
+.mactions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+.mbtn{height:36px;padding:0 16px;border-radius:10px;border:1px solid var(--nt-border);background:transparent;color:var(--nt-fg);font:inherit;font-size:13px;cursor:pointer}
+.mbtn:hover{background:var(--nt-hover)}
+.mbtn.primary{background:var(--nt-accent);border-color:var(--nt-accent);color:var(--nt-accent-fg);font-weight:600}
+.mbtn.primary:hover{background:var(--nt-accent-h)}
+#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);display:flex;align-items:center;gap:14px;background:var(--nt-fg);color:var(--nt-bg);padding:10px 16px;border-radius:12px;font-size:13px;box-shadow:0 10px 30px rgba(0,0,0,.28);z-index:70;animation:toastIn .18s ease-out}
+#toast[hidden]{display:none}
+#undobtn{border:none;background:transparent;color:inherit;font:inherit;font-weight:700;text-decoration:underline;cursor:pointer;padding:0}
+#undobtn[hidden]{display:none}
+.tile:focus-visible,.kebab:focus-visible,.mark:focus-visible,button.go:focus-visible,input#q:focus-visible,.mbtn:focus-visible,#undobtn:focus-visible,.minput:focus-visible{outline:2px solid var(--nt-focus);outline-offset:2px}
+@keyframes markIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes pop{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes toastIn{from{opacity:0;transform:translate(-50%,8px)}to{opacity:1;transform:translate(-50%,0)}}
+@media (max-width:640px){body{padding-top:8vh}h1{font-size:34px}.sub{margin-bottom:20px}.sect{margin-top:22px}}
+@media (prefers-reduced-motion: reduce){.tile,.mark,.logo,.modal,.mcard,#toast{animation:none}button.go:active,.mark:active,.tile:active{transform:none}}</style>"###;
 
-const NEWTAB_BODY: &str = r###"<h1>RustBrave</h1><div class="sub">Fastest, lightest - private by default.</div><form id="f"><input id="q" placeholder="Search Google or enter a URL" autocomplete="off" role="searchbox" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button class="go" type="submit">Search</button><div id="suggest" role="listbox" aria-label="Suggestions" hidden></div></form><div id="marks"></div><div id="tops" aria-label="Top sites"></div>"###;
+const NEWTAB_BODY: &str = r###"<h1>RustBrave</h1><div class="sub">Fastest, lightest - private by default.</div><form id="f"><input id="q" placeholder="Search Google or enter a URL" autocomplete="off" role="searchbox" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button class="go" type="submit">Search</button><div id="suggest" role="listbox" aria-label="Suggestions" hidden></div></form><div class="sect" id="shlbl">Shortcuts</div><div id="tops" aria-label="Shortcuts"></div><div class="sect" id="bklbl" hidden>Bookmarks</div><div id="marks" aria-label="Bookmarks"></div><div class="sect" id="rclbl" hidden>Recent</div><div id="recent" aria-label="Recent sites"></div><div id="topmodal" class="modal" hidden><div class="mcard" role="dialog" aria-modal="true" aria-labelledby="mtitle"><h3 id="mtitle">Add site</h3><label class="mlabel" for="mname">Name (optional)</label><input class="minput" id="mname" autocomplete="off" maxlength="64"><label class="mlabel" for="murl">URL</label><input class="minput" id="murl" autocomplete="off" placeholder="example.com" spellcheck="false"><p class="err" id="merr" role="alert" hidden></p><div class="mactions"><button class="mbtn" id="mcancel" type="button">Cancel</button><button class="mbtn primary" id="msave" type="button">Save</button></div></div></div><div id="toast" role="status" aria-live="polite" hidden><span id="toastmsg"></span><button id="undobtn" type="button" hidden>Undo</button></div>"###;
 
 const NEWTAB_TAIL: &str = r###";function rbIpc(m){try{window.ipc.postMessage(m);}catch(e){}}
 var q=document.getElementById('q'),sugBox=document.getElementById('suggest'),sugItems=[],sugSel=-1,sugTimer=0;
@@ -3609,8 +3930,76 @@ q.addEventListener('input',function(){clearTimeout(sugTimer);var v=q.value;sugTi
 q.addEventListener('blur',function(){setTimeout(rbSugHide,150);});
 q.addEventListener('keydown',function(e){if(e.key==='ArrowDown'&&sugItems.length){e.preventDefault();sugSel=(sugSel+1)%sugItems.length;rbSugRender();}else if(e.key==='ArrowUp'&&sugItems.length){e.preventDefault();sugSel=(sugSel<=0?sugItems.length-1:sugSel-1);rbSugRender();}else if(e.key==='Escape'){rbSugHide();}});
 document.getElementById('f').onsubmit=function(e){e.preventDefault();var v=q.value;if(sugSel>=0&&sugItems[sugSel])v=sugItems[sugSel].u;rbIpc('go\t'+v);rbSugHide();};
-(function(){var c=document.getElementById('marks');B.forEach(function(b,i){var btn=document.createElement('button');btn.className='mark';btn.textContent=b.t||b.u;btn.style.animationDelay=(i*30)+'ms';btn.onclick=function(){rbIpc('go\t'+b.u);};c.appendChild(btn);});})();
-(function(){var c=document.getElementById('tops');if(!c||typeof T==='undefined')return;T.forEach(function(b,i){var btn=document.createElement('button');btn.className='mark';btn.style.animationDelay=((i+4)*30)+'ms';if(b.f){var img=document.createElement('img');img.src=b.f;img.alt='';img.draggable=false;img.style.cssText='width:14px;height:14px;vertical-align:-2px;margin-right:7px';btn.appendChild(img);}var s=document.createElement('span');s.textContent=b.t||b.u;btn.appendChild(s);btn.onclick=function(){rbIpc('go\t'+b.u);};c.appendChild(btn);});})();
+function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e;}
+function rbLetter(s){var c=String(s||'?').trim().charAt(0);return (c||'?').toUpperCase();}
+function rbHue(s){var h=0;for(var i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))%360;return h;}
+var topsEl=document.getElementById('tops'),marksEl=document.getElementById('marks'),recentEl=document.getElementById('recent');
+var shLbl=document.getElementById('shlbl'),bkLbl=document.getElementById('bklbl'),rcLbl=document.getElementById('rclbl');
+var modal=document.getElementById('topmodal'),mTitle=document.getElementById('mtitle'),mName=document.getElementById('mname'),mUrl=document.getElementById('murl'),mErr=document.getElementById('merr');
+var editing=-1,menu=null,undoData=null,toastTimer=0,lastFocus=null;
+function closeMenu(){if(menu){menu.remove();menu=null;}var ks=document.querySelectorAll('.kebab[aria-expanded="true"]');for(var i=0;i<ks.length;i++)ks[i].setAttribute('aria-expanded','false');}
+function showErr(t){mErr.textContent=t||'';mErr.hidden=!t;}
+function openMenu(i,wrap){closeMenu();var m=el('div','tmenu');m.setAttribute('role','menu');m.setAttribute('aria-label','Shortcut options');
+ function item(label,fn,opts){var b=el('button','tmi'+(opts&&opts.danger?' danger':''),label);b.type='button';b.setAttribute('role','menuitem');if(opts&&opts.disabled){b.disabled=true;}else{b.onclick=function(e){e.stopPropagation();closeMenu();fn();};}m.appendChild(b);return b;}
+ item('Edit',function(){startEdit(i);});
+ item('Move left',function(){rbIpc('topmove\t'+JSON.stringify({from:i,to:i-1}));},{disabled:i===0});
+ item('Move right',function(){rbIpc('topmove\t'+JSON.stringify({from:i,to:i+1}));},{disabled:i>=(S||[]).length-1});
+ item('Remove',function(){rbIpc('topremove\t'+i);},{danger:true});
+ wrap.appendChild(m);menu=m;var f=m.querySelector('button:not([disabled])');if(f)f.focus();
+}
+function renderTops(){closeMenu();topsEl.innerHTML='';shLbl.hidden=!!INC;topsEl.hidden=!!INC;
+ if(INC)return;
+ (S||[]).forEach(function(s,i){
+  var wrap=el('div','tilewrap');
+  var btn=el('button','tile');btn.type='button';btn.draggable=true;btn.title=(s.t||s.u)+' - '+s.u;btn.setAttribute('aria-label','Open '+(s.t||s.u));btn.style.animationDelay=(i*24)+'ms';
+  btn.onclick=function(){rbIpc('go\t'+s.u);};
+  btn.addEventListener('dragstart',function(e){try{e.dataTransfer.setData('text/plain',String(i));e.dataTransfer.effectAllowed='move';}catch(x){}wrap.classList.add('dragging');});
+  btn.addEventListener('dragend',function(){wrap.classList.remove('dragging');});
+  wrap.addEventListener('dragover',function(e){e.preventDefault();try{e.dataTransfer.dropEffect='move';}catch(x){}wrap.classList.add('drop');});
+  wrap.addEventListener('dragleave',function(){wrap.classList.remove('drop');});
+  wrap.addEventListener('drop',function(e){e.preventDefault();wrap.classList.remove('drop');var from=-1;try{from=parseInt(e.dataTransfer.getData('text/plain'),10);}catch(x){}if(from>=0&&from!==i)rbIpc('topmove\t'+JSON.stringify({from:from,to:i}));});
+  var ico;
+  if(s.f){ico=document.createElement('img');ico.src=s.f;ico.alt='';ico.draggable=false;ico.className='ico';}
+  else{ico=el('span','ico ph',rbLetter(s.t||s.u));ico.style.setProperty('--h',String(rbHue(s.u)));}
+  btn.appendChild(ico);btn.appendChild(el('span','lbl',s.t||s.u));
+  var keb=el('button','kebab','\u22EE');keb.type='button';keb.setAttribute('aria-haspopup','menu');keb.setAttribute('aria-expanded','false');keb.setAttribute('aria-label','Options for '+(s.t||s.u));
+  keb.onclick=function(e){e.stopPropagation();var open=menu&&menu.parentNode===wrap;closeMenu();if(!open){openMenu(i,wrap);keb.setAttribute('aria-expanded','true');}};
+  wrap.appendChild(btn);wrap.appendChild(keb);topsEl.appendChild(wrap);
+ });
+ var add=el('button','tile tile-add');add.type='button';add.setAttribute('aria-label','Add shortcut');
+ add.appendChild(el('span','ico','+'));add.appendChild(el('span','lbl','Add site'));
+ add.onclick=function(){startAdd();};
+ topsEl.appendChild(add);
+}
+function renderChips(){
+ marksEl.innerHTML='';recentEl.innerHTML='';
+ var b=B||[],t=(INC?[]:(T||[]));
+ bkLbl.hidden=!b.length;marksEl.hidden=!b.length;
+ rcLbl.hidden=!t.length;recentEl.hidden=!t.length;
+ b.forEach(function(x,i){var btn=el('button','mark',x.t||x.u);btn.type='button';btn.style.animationDelay=(i*24)+'ms';btn.onclick=function(){rbIpc('go\t'+x.u);};marksEl.appendChild(btn);});
+ t.forEach(function(x,i){var btn=el('button','mark mark-recent');btn.type='button';btn.style.animationDelay=(i*24)+'ms';btn.onclick=function(){rbIpc('go\t'+x.u);};if(x.f){var img=document.createElement('img');img.src=x.f;img.alt='';img.draggable=false;img.className='chipico';btn.appendChild(img);}btn.appendChild(el('span',null,x.t||x.u));recentEl.appendChild(btn);});
+}
+function startAdd(){lastFocus=document.activeElement;editing=-1;mTitle.textContent='Add site';mName.value='';mUrl.value='';showErr('');modal.hidden=false;setTimeout(function(){mUrl.focus();},20);}
+function startEdit(i){var s=(S||[])[i];if(!s)return;lastFocus=document.activeElement;editing=i;mTitle.textContent='Edit site';mName.value=s.t||'';mUrl.value=s.u||'';showErr('');modal.hidden=false;setTimeout(function(){mName.focus();mName.select();},20);}
+function closeModal(){if(modal.hidden)return;modal.hidden=true;editing=-1;showErr('');if(lastFocus&&lastFocus.focus)lastFocus.focus();lastFocus=null;closeMenu();}
+document.getElementById('mcancel').onclick=closeModal;
+document.getElementById('msave').onclick=function(){
+ var u=mUrl.value.trim();
+ if(!u){showErr('Enter a web address such as example.com.');mUrl.focus();return;}
+ if(editing>=0)rbIpc('topedit\t'+JSON.stringify({i:editing,t:mName.value,u:u}));
+ else rbIpc('topadd\t'+JSON.stringify({t:mName.value,u:u}));
+};
+modal.addEventListener('mousedown',function(e){if(e.target===modal)closeModal();});
+[mName,mUrl].forEach(function(inp){inp.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();document.getElementById('msave').click();}});});
+function rbToast(msg,data){var t=document.getElementById('toast');document.getElementById('toastmsg').textContent=msg;undoData=data||null;document.getElementById('undobtn').hidden=!undoData;t.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(function(){t.hidden=true;},5000);}
+document.getElementById('undobtn').onclick=function(){if(undoData)rbIpc('topundo\t'+JSON.stringify(undoData));undoData=null;document.getElementById('toast').hidden=true;};
+document.addEventListener('keydown',function(e){if(e.key!=='Escape')return;if(menu){closeMenu();}else if(!modal.hidden){closeModal();}});
+document.addEventListener('mousedown',function(e){if(menu&&!menu.contains(e.target)&&!(e.target.classList&&e.target.classList.contains('kebab')))closeMenu();},true);
+window.rbTopRender=function(list){S=list||[];renderTops();};
+window.rbTopError=function(msg){showErr(msg);};
+window.rbTopSaved=function(){closeModal();};
+window.rbTopToast=function(msg,data){rbToast(msg,data);};
+renderTops();renderChips();
 </script></body></html>"###;
 
 const SETTINGS_CSS: &str = r###"<style>:root{--s-bg:#f6f2ea;--s-fg:#201a15;--s-dim:#6b6259;--s-border:#e3dccd;--s-card:#fffdf8;--s-hover:#f3eee3;--s-accent:#b0450a;--s-accent-soft:#fbe9d9;--s-danger:#b3261e}html[data-theme="dark"]{--s-bg:#16130f;--s-fg:#f2ead9;--s-dim:#b3a893;--s-border:#3d362c;--s-card:#211c17;--s-hover:#2e2822;--s-accent:#ff8a3d;--s-accent-soft:#3a2a1c;--s-danger:#f28b82}body{margin:0;padding:32px 6vw 48px;font-family:'Segoe UI',system-ui,sans-serif;background:var(--s-bg);color:var(--s-fg);transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:30px;font-weight:600;margin:0 0 6px}.lead{color:var(--s-dim);font-size:14px;margin:0 0 26px}section{background:var(--s-card);border:1px solid var(--s-border);border-radius:12px;box-shadow:0 1px 3px rgba(58,42,20,.07);padding:18px 22px;margin-bottom:16px;max-width:860px;animation:secIn .24s ease-out both}section:nth-of-type(2){animation-delay:40ms}section:nth-of-type(3){animation-delay:80ms}section:nth-of-type(4){animation-delay:120ms}section:nth-of-type(5){animation-delay:160ms}h2{font-size:14px;font-weight:600;margin:0 0 12px;color:var(--s-fg)}.opt{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--s-border);background:transparent;color:var(--s-fg);border-radius:18px;padding:8px 18px;font-size:13px;cursor:pointer;margin:0 10px 8px 0;transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out}.opt:hover{background:var(--s-hover)}.opt:active{transform:scale(.97)}.opt.on{border-color:var(--s-accent);color:var(--s-accent);background:var(--s-accent-soft);font-weight:600}.opt:focus-visible{outline:2px solid var(--s-accent);outline-offset:2px}.note{color:var(--s-dim);font-size:13px;margin:8px 0 0;line-height:1.5}.lrow{display:flex;gap:12px;font-size:13px;padding:5px 2px;border-bottom:1px solid var(--s-border)}.lrow:last-child{border-bottom:none}.lname{font-weight:600}.lstat{color:var(--s-dim)}.kv{font-size:13px;color:var(--s-dim);margin:4px 0}.kv b{color:var(--s-fg);font-weight:600}@keyframes secIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}.slogo{width:72px;height:72px;object-fit:contain;display:block;margin-bottom:12px}@media (prefers-reduced-motion: reduce){section{animation:none}.opt:active{transform:none}}</style>"###;
@@ -4036,5 +4425,35 @@ mod tests {
                 .contains("e.pause()")
         );
         assert!(super::media_eval("bogus", 0).is_none());
+    }
+
+    #[test]
+    fn incognito_newtab_payload_never_contains_profile_lists() {
+        let dir = test_dir("newtab-incognito");
+        let mut store = crate::store::Store::load(&dir);
+        store.bookmarks.push(crate::store::Bookmark {
+            title: "Private Bookmark".into(),
+            url: "https://bm.example/".into(),
+            ts: 1,
+        });
+        store.history.push(crate::store::HistoryEntry {
+            url: "https://recent.example/".into(),
+            title: "Recent".into(),
+            ts: 1,
+        });
+        store.add_shortcut("Shortcut", "shortcut.example").unwrap();
+        let favicons = std::collections::HashMap::new();
+        let (b, t, s) = super::newtab_payload(&store, &favicons, false);
+        assert_eq!((b.len(), t.len(), s.len()), (1, 1, 1));
+        let (b, t, s) = super::newtab_payload(&store, &favicons, true);
+        assert!(b.is_empty() && t.is_empty() && s.is_empty());
+        // Defence in depth: even if a caller one day passes the real
+        // store, a private New Tab must not carry profile URLs.
+        let html = super::newtab_html(&store, "dark", &favicons, true);
+        assert!(!html.contains("bm.example"));
+        assert!(!html.contains("recent.example"));
+        assert!(!html.contains("shortcut.example"));
+        assert!(html.contains("var S=[]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

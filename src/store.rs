@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 const MAX_HISTORY: usize = 5000;
 const MAX_BOOKMARKS: usize = 1000;
+/// User-managed New Tab shortcuts. Bounded so the grid stays a grid
+/// and a corrupt or hostile file cannot make the New Tab unbounded.
+pub const MAX_SHORTCUTS: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -23,10 +26,32 @@ pub struct Bookmark {
     pub ts: i64,
 }
 
+/// One user-managed New Tab shortcut. Distinct from history-derived
+/// "top sites": these survive history clearing and are never invented.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shortcut {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub ts: i64,
+}
+
+/// Why a shortcut mutation was refused. The GUI turns these into the
+/// inline message shown in the Add/Edit dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutError {
+    InvalidUrl,
+    Duplicate,
+    Full,
+    NotFound,
+}
+
 pub struct Store {
     dir: PathBuf,
     pub history: Vec<HistoryEntry>,
     pub bookmarks: Vec<Bookmark>,
+    /// Display order is the vector order (drag-and-drop reorders it).
+    pub shortcuts: Vec<Shortcut>,
 }
 
 impl Store {
@@ -41,6 +66,7 @@ impl Store {
             dir: dir.to_path_buf(),
             history: load_json(&dir.join("history.json")),
             bookmarks: load_json(&dir.join("bookmarks.json")),
+            shortcuts: load_json(&dir.join("top_sites.json")),
         }
     }
 
@@ -111,12 +137,116 @@ impl Store {
         let _ = self.save_history();
     }
 
+    /// Add a user-managed shortcut. Validation and title derivation are
+    /// centralized in `core` so the GUI and the store cannot disagree.
+    pub fn add_shortcut(&mut self, title: &str, url: &str) -> Result<usize, ShortcutError> {
+        let Some(url) = crate::core::normalize_shortcut_url(url) else {
+            return Err(ShortcutError::InvalidUrl);
+        };
+        if self.shortcuts.iter().any(|s| s.url == url) {
+            return Err(ShortcutError::Duplicate);
+        }
+        if self.shortcuts.len() >= MAX_SHORTCUTS {
+            return Err(ShortcutError::Full);
+        }
+        let title = crate::core::shortcut_title(title, &url);
+        self.shortcuts.push(Shortcut {
+            title,
+            url,
+            ts: now_unix(),
+        });
+        let _ = self.save_shortcuts();
+        Ok(self.shortcuts.len() - 1)
+    }
+
+    /// Replace title and URL of an existing shortcut. Rejects a URL
+    /// already used by a different slot.
+    pub fn update_shortcut(
+        &mut self,
+        index: usize,
+        title: &str,
+        url: &str,
+    ) -> Result<(), ShortcutError> {
+        let Some(url) = crate::core::normalize_shortcut_url(url) else {
+            return Err(ShortcutError::InvalidUrl);
+        };
+        if self
+            .shortcuts
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != index && s.url == url)
+        {
+            return Err(ShortcutError::Duplicate);
+        }
+        let Some(shortcut) = self.shortcuts.get_mut(index) else {
+            return Err(ShortcutError::NotFound);
+        };
+        shortcut.title = crate::core::shortcut_title(title, &url);
+        shortcut.url = url;
+        let _ = self.save_shortcuts();
+        Ok(())
+    }
+
+    /// Remove a shortcut and return it, so the UI can offer undo.
+    pub fn remove_shortcut(&mut self, index: usize) -> Option<Shortcut> {
+        if index >= self.shortcuts.len() {
+            return None;
+        }
+        let removed = self.shortcuts.remove(index);
+        let _ = self.save_shortcuts();
+        Some(removed)
+    }
+
+    /// Re-insert a removed shortcut at its old position (undo).
+    pub fn restore_shortcut(
+        &mut self,
+        index: usize,
+        title: &str,
+        url: &str,
+    ) -> Result<usize, ShortcutError> {
+        let Some(url) = crate::core::normalize_shortcut_url(url) else {
+            return Err(ShortcutError::InvalidUrl);
+        };
+        if self.shortcuts.len() >= MAX_SHORTCUTS {
+            return Err(ShortcutError::Full);
+        }
+        if self.shortcuts.iter().any(|s| s.url == url) {
+            return Err(ShortcutError::Duplicate);
+        }
+        let at = index.min(self.shortcuts.len());
+        self.shortcuts.insert(
+            at,
+            Shortcut {
+                title: crate::core::shortcut_title(title, &url),
+                url,
+                ts: now_unix(),
+            },
+        );
+        let _ = self.save_shortcuts();
+        Ok(at)
+    }
+
+    /// Move a shortcut to a new position; the resulting order is saved.
+    pub fn move_shortcut(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.shortcuts.len() || to >= self.shortcuts.len() || from == to {
+            return false;
+        }
+        let shortcut = self.shortcuts.remove(from);
+        self.shortcuts.insert(to, shortcut);
+        let _ = self.save_shortcuts();
+        true
+    }
+
     fn save_history(&self) -> std::io::Result<()> {
         write_json_atomic(&self.dir.join("history.json"), &self.history)
     }
 
     fn save_bookmarks(&self) -> std::io::Result<()> {
         write_json_atomic(&self.dir.join("bookmarks.json"), &self.bookmarks)
+    }
+
+    fn save_shortcuts(&self) -> std::io::Result<()> {
+        write_json_atomic(&self.dir.join("top_sites.json"), &self.shortcuts)
     }
 }
 
@@ -491,5 +621,68 @@ mod tests {
                 PathBuf::from(dir).join("webview2")
             );
         }
+    }
+
+    #[test]
+    fn shortcuts_roundtrip_dedup_and_cap() {
+        let dir = test_dir("shortcuts");
+        let mut store = Store::load(&dir);
+        assert_eq!(store.add_shortcut("", "example.com"), Ok(0));
+        assert_eq!(store.shortcuts[0].title, "example.com");
+        assert_eq!(
+            store.add_shortcut("Dup", "https://example.com"),
+            Err(super::ShortcutError::Duplicate)
+        );
+        assert_eq!(
+            store.add_shortcut("Bad", "javascript:alert(1)"),
+            Err(super::ShortcutError::InvalidUrl)
+        );
+        for i in 1..super::MAX_SHORTCUTS {
+            store.add_shortcut("", &format!("site{i}.example")).unwrap();
+        }
+        assert_eq!(
+            store.add_shortcut("", "overflow.example"),
+            Err(super::ShortcutError::Full)
+        );
+        let reloaded = Store::load(&dir);
+        assert_eq!(reloaded.shortcuts.len(), super::MAX_SHORTCUTS);
+        assert_eq!(reloaded.shortcuts[0].url, "https://example.com");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcuts_edit_remove_undo_and_reorder() {
+        let dir = test_dir("shortcuts-mutate");
+        let mut store = Store::load(&dir);
+        store.add_shortcut("One", "one.example").unwrap();
+        store.add_shortcut("Two", "two.example").unwrap();
+        store.add_shortcut("Three", "three.example").unwrap();
+        assert_eq!(
+            store.update_shortcut(1, "Two!", "https://two.example/path"),
+            Ok(())
+        );
+        assert_eq!(store.shortcuts[1].title, "Two!");
+        assert_eq!(
+            store.update_shortcut(1, "Clash", "https://one.example"),
+            Err(super::ShortcutError::Duplicate)
+        );
+        assert_eq!(
+            store.update_shortcut(9, "Gone", "https://gone.example"),
+            Err(super::ShortcutError::NotFound)
+        );
+        let removed = store.remove_shortcut(1).unwrap();
+        assert_eq!(removed.title, "Two!");
+        assert_eq!(store.shortcuts.len(), 2);
+        assert_eq!(
+            store.restore_shortcut(1, "Two!", "https://two.example/path"),
+            Ok(1)
+        );
+        assert_eq!(store.shortcuts[1].url, "https://two.example/path");
+        assert!(store.move_shortcut(2, 0));
+        assert_eq!(store.shortcuts[0].url, "https://three.example");
+        assert!(!store.move_shortcut(0, 9));
+        let reloaded = Store::load(&dir);
+        assert_eq!(reloaded.shortcuts[0].url, "https://three.example");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -103,6 +103,59 @@ pub fn resolve_address_with_engine(text: &str, engine: SearchEngine) -> String {
     search_url(engine, t)
 }
 
+/// Normalize a user-entered shortcut target into a real http(s) URL.
+///
+/// Unlike address resolution this never falls back to a search: a
+/// shortcut that silently became a search would look like a broken
+/// tile. Rejects non-web schemes, userinfo, whitespace, control
+/// characters, and hosts that are not a domain, IP, or local name.
+pub fn normalize_shortcut_url(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty()
+        || t.len() > 2048
+        || t.contains('@')
+        || t.contains('\\')
+        || t.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let url = if let Some(rest) = strip_scheme(t, "https://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = strip_scheme(t, "http://") {
+        format!("http://{rest}")
+    } else if t.contains("://") {
+        // javascript:, data:, file:, about: ... are not shortcuts.
+        return None;
+    } else {
+        format!("https://{t}")
+    };
+    let rest = url.split_once("://")?.1;
+    let hostport = host_of(rest);
+    if !valid_hostport(hostport) || !(looks_like_url(hostport) || is_local_host(hostport)) {
+        return None;
+    }
+    Some(lower_host_segment(&url))
+}
+
+/// Display title for a shortcut: the user's text when present, else the
+/// host without `www.`. Control characters are stripped and the result
+/// is bounded so a hostile title cannot distort the New Tab layout.
+pub fn shortcut_title(input: &str, url: &str) -> String {
+    let typed: String = input.chars().filter(|c| !c.is_control()).take(64).collect();
+    let typed = typed.trim();
+    let title = if typed.is_empty() {
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        host_of(rest).trim_start_matches("www.").to_string()
+    } else {
+        typed.to_string()
+    };
+    if title.is_empty() {
+        url.to_string()
+    } else {
+        title
+    }
+}
+
 /// Like [`is_blocked_with_lists`] with no lists loaded: only the bundled
 /// v1 blocklist applies. Used by tests as the bundled baseline.
 /// Like [`is_blocked`], plus the user's filter lists. The bundled list is
@@ -948,6 +1001,53 @@ mod tests {
             resolve_address("hello world"),
             "https://www.google.com/search?q=hello+world"
         );
+    }
+
+    #[test]
+    fn shortcut_urls_require_a_real_web_target() {
+        assert_eq!(
+            super::normalize_shortcut_url("example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            super::normalize_shortcut_url("  HTTP://Example.COM/Path?q=1  ").as_deref(),
+            Some("http://example.com/Path?q=1")
+        );
+        assert_eq!(
+            super::normalize_shortcut_url("localhost:3000").as_deref(),
+            Some("https://localhost:3000")
+        );
+        assert_eq!(
+            super::normalize_shortcut_url("http://127.0.0.1:8080/x").as_deref(),
+            Some("http://127.0.0.1:8080/x")
+        );
+        // Not shortcuts: searches, other schemes, userinfo, bare labels.
+        assert_eq!(super::normalize_shortcut_url("hello world"), None);
+        assert_eq!(super::normalize_shortcut_url("javascript:alert(1)"), None);
+        assert_eq!(
+            super::normalize_shortcut_url("https://user@example.com"),
+            None
+        );
+        assert_eq!(super::normalize_shortcut_url("https://"), None);
+        assert_eq!(super::normalize_shortcut_url("intranet"), None);
+        assert_eq!(
+            super::normalize_shortcut_url("https://example.com/a b"),
+            None
+        );
+    }
+
+    #[test]
+    fn shortcut_titles_fall_back_to_the_host() {
+        assert_eq!(
+            super::shortcut_title("", "https://www.example.com/x"),
+            "example.com"
+        );
+        assert_eq!(
+            super::shortcut_title("  Docs\t", "https://docs.example.com"),
+            "Docs"
+        );
+        let long = "x".repeat(200);
+        assert_eq!(super::shortcut_title(&long, "https://e.com").len(), 64);
     }
 
     #[test]
