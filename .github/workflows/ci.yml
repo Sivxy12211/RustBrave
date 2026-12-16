@@ -14,6 +14,8 @@ jobs:
           components: clippy, rustfmt
       - name: Format
         run: cargo fmt --all -- --check
+      - name: UI scripts
+        run: node tools/check-ui.mjs
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
