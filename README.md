@@ -32,12 +32,19 @@ needed. Requires the Microsoft Edge WebView2 Runtime (preinstalled on Windows 11
   screen-share picker (Window / Entire Screen).
 - **Clean chrome** — light & dark themes that follow Windows, a full settings page,
   incognito tabs, downloads with a dangerous-file hold, favicons cached for offline use.
+- **Your New Tab** — the Ember Ink start page with a persistent shortcut grid: add,
+  edit, reorder (buttons or drag) and remove up to 12 shortcuts, with a 5-second undo
+  and duplicate/invalid-URL checks. Optional custom wallpaper (downscaled and re-encoded
+  in the browser, stored only in the local data folder, never shown in private tabs).
+  Recent sites and bookmark chips carry favicons.
 - **Keyboard-first** — Ctrl+L / Ctrl+F / Ctrl+T / Ctrl+W / Ctrl+Tab, Ctrl+wheel zoom.
 
 Honest limits are documented in [spec/SPEC.md](spec/SPEC.md) and in
 [docs/REDESIGN-2026-12-16-REPORT.md](docs/REDESIGN-2026-12-16-REPORT.md) (e.g. the
 proxy layer still cannot attribute HTTPS CONNECT tunnels to a page, scriptlets are
-deliberately not executed, and some YouTube placements are server-side).
+deliberately not executed, some YouTube placements are server-side, and private tabs
+share the network session with normal tabs — bookmarks, downloads and the Shields
+counter are shared on purpose, and the Settings page says so).
 
 ## Build from source
 
