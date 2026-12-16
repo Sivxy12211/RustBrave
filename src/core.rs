@@ -124,27 +124,50 @@ pub fn engine_from_texts(texts: &[&str]) -> adblock::Engine {
     adblock::Engine::from_filter_set(set, true)
 }
 
-/// Shields-governed decision: master blocker off allows everything;
-/// shields down for the effective origin allows; otherwise the
-/// bundled list (absolute) then the adblock engine decide. The
-/// effective origin is the page the request belongs to: its keyed
-/// host decides Shields, and the full source URL drives engine
-/// third-party/domain matching. Without an origin the request's
-/// own keyed host is effective and the source is empty (which the
-/// engine treats as third-party — pinned by
+/// Which layer produced a block decision. Recorded on verified
+/// block events so the UI can explain *why* a request was stopped
+/// without inventing a matched rule the engine does not expose
+/// (adblock 0.11's `BlockerResult` carries only `matched`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSource {
+    /// The bundled 16-domain lite blocklist (`BLOCKLIST`).
+    Bundled,
+    /// A user-installed filter list via the adblock engine.
+    FilterList,
+}
+
+impl BlockSource {
+    /// Human-readable source label for block events / the UI.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Bundled => "Bundled tracker list",
+            Self::FilterList => "Filter rule",
+        }
+    }
+}
+
+/// Shields-governed decision with provenance: `Ok(None)` = allowed,
+/// `Ok(Some(source))` = blocked by that layer. Master blocker off
+/// allows everything; shields down for the effective origin allows;
+/// otherwise the bundled list (absolute) then the adblock engine
+/// decide. The effective origin is the page the request belongs to:
+/// its keyed host decides Shields, and the full source URL drives
+/// engine third-party/domain matching. Without an origin the
+/// request's own keyed host is effective and the source is empty
+/// (which the engine treats as third-party — pinned by
 /// `governed_third_party_semantics`). Malformed URLs error before
 /// any policy is consulted.
-pub fn blocked_governed(
+pub fn decide_blocked(
     url: &str,
     engine: &adblock::Engine,
     blocker_on: bool,
     shields_off: &[String],
     origin_url: Option<&str>,
     resource_type: &str,
-) -> Result<bool, ()> {
+) -> Result<Option<BlockSource>, ()> {
     let host = url_target(url)?;
     if !blocker_on {
-        return Ok(false);
+        return Ok(None);
     }
     let keyed_fallback = host.strip_prefix("www.").unwrap_or(&host).to_string();
     let effective = match origin_url {
@@ -152,10 +175,10 @@ pub fn blocked_governed(
         _ => keyed_fallback,
     };
     if shields_off.iter().any(|h| h == &effective) {
-        return Ok(false);
+        return Ok(None);
     }
     if bundled_blocks(&host) {
-        return Ok(true);
+        return Ok(Some(BlockSource::Bundled));
     }
     // The engine matches hosts case-sensitively; browsers always send
     // lowercase hosts, but CLI input might not — normalize the host
@@ -164,7 +187,30 @@ pub fn blocked_governed(
     let request =
         adblock::request::Request::new(&engine_url, origin_url.unwrap_or(""), resource_type)
             .map_err(|_| ())?;
-    Ok(engine.check_network_request(&request).matched)
+    Ok(engine
+        .check_network_request(&request)
+        .matched
+        .then_some(BlockSource::FilterList))
+}
+
+/// Boolean form of [`decide_blocked`] (CLI/spec compatibility).
+pub fn blocked_governed(
+    url: &str,
+    engine: &adblock::Engine,
+    blocker_on: bool,
+    shields_off: &[String],
+    origin_url: Option<&str>,
+    resource_type: &str,
+) -> Result<bool, ()> {
+    decide_blocked(
+        url,
+        engine,
+        blocker_on,
+        shields_off,
+        origin_url,
+        resource_type,
+    )
+    .map(|decision| decision.is_some())
 }
 
 /// Upper bound on one injected cosmetic stylesheet, in bytes. Rules past
@@ -176,6 +222,11 @@ const COSMETIC_CSS_MAX: usize = 1024 * 1024;
 /// generic class/id sweep ([`generic_cosmetic_css`]).
 pub struct UrlCosmetic {
     pub css: String,
+    /// Stylesheet rules actually pushed (hide selectors + procedural
+    /// CSS pairs that passed the breakout guard and fit the cap).
+    /// Reported to the UI as the cosmetic-filter count for the page;
+    /// never merged into the network-block count.
+    pub rules: usize,
     pub exceptions: std::collections::HashSet<String>,
     pub generichide: bool,
 }
@@ -190,10 +241,13 @@ pub struct UrlCosmetic {
 pub fn url_cosmetic(engine: &adblock::Engine, url: &str) -> UrlCosmetic {
     let resources = engine.url_cosmetic_resources(url);
     let mut css = String::new();
+    let mut rules = 0usize;
     let mut hide: Vec<String> = resources.hide_selectors.into_iter().collect();
     hide.sort();
     for sel in &hide {
-        push_css_rule(&mut css, sel, "display: none !important");
+        if push_css_rule(&mut css, sel, "display: none !important") {
+            rules += 1;
+        }
     }
     let mut extra: Vec<(String, String)> = Vec::new();
     for json in &resources.procedural_actions {
@@ -206,10 +260,13 @@ pub fn url_cosmetic(engine: &adblock::Engine, url: &str) -> UrlCosmetic {
     }
     extra.sort();
     for (sel, style) in &extra {
-        push_css_rule(&mut css, sel, style);
+        if push_css_rule(&mut css, sel, style) {
+            rules += 1;
+        }
     }
     UrlCosmetic {
         css,
+        rules,
         exceptions: resources.exceptions,
         generichide: resources.generichide,
     }
@@ -223,15 +280,18 @@ pub fn generic_cosmetic_css(
     classes: &[String],
     ids: &[String],
     exceptions: &std::collections::HashSet<String>,
-) -> String {
+) -> (String, usize) {
     let mut sels = engine.hidden_class_id_selectors(classes.iter(), ids.iter(), exceptions);
     sels.sort();
     sels.dedup();
     let mut css = String::new();
+    let mut rules = 0usize;
     for sel in &sels {
-        push_css_rule(&mut css, sel, "display: none !important");
+        if push_css_rule(&mut css, sel, "display: none !important") {
+            rules += 1;
+        }
     }
-    css
+    (css, rules)
 }
 
 /// Where a suggestion came from. Serialized to the UI as
@@ -362,13 +422,18 @@ pub fn parse_suggest_response(body: &str, limit: usize) -> Vec<String> {
         .collect()
 }
 
-fn push_css_rule(css: &mut String, selector: &str, style: &str) {
+/// Push one `selector{style}` rule if it passes the breakout guard
+/// and fits the cap. Returns whether the rule was pushed.
+fn push_css_rule(css: &mut String, selector: &str, style: &str) -> bool {
     if !css_selector_ok(selector) || !css_selector_ok(style) {
-        return;
+        return false;
     }
     let rule = format!("{selector}{{{style}}}");
     if css.len() + rule.len() <= COSMETIC_CSS_MAX {
         css.push_str(&rule);
+        true
+    } else {
+        false
     }
 }
 
@@ -1323,6 +1388,7 @@ mod tests {
             "{}",
             got.css
         );
+        assert_eq!(got.rules, 1);
         assert!(!got.generichide);
         let other = super::url_cosmetic(&engine, "https://other.example/page");
         assert!(other.css.is_empty(), "{}", other.css);
@@ -1356,15 +1422,83 @@ mod tests {
     fn generic_cosmetic_css_hides_listed_class_unless_excepted() {
         let engine = super::engine_from_texts(&["##.pubad\n"]);
         let res = super::url_cosmetic(&engine, "https://example.com/page");
-        let css =
+        let (css, rules) =
             super::generic_cosmetic_css(&engine, &["pubad".to_string()], &[], &res.exceptions);
         assert!(css.contains(".pubad{display: none !important}"), "{css}");
+        assert_eq!(rules, 1);
+        assert_eq!(res.rules, 0);
 
         let engine = super::engine_from_texts(&["##.pubad\nexample.com#@#.pubad\n"]);
         let res = super::url_cosmetic(&engine, "https://example.com/page");
-        let css =
+        let (css, rules) =
             super::generic_cosmetic_css(&engine, &["pubad".to_string()], &[], &res.exceptions);
         assert!(!css.contains(".pubad"), "{css}");
+        assert_eq!(rules, 0);
+    }
+
+    #[test]
+    fn decide_blocked_reports_which_layer_blocked() {
+        let engine = super::engine_from_texts(&["||ads.example^\n"]);
+        // Bundled 16-domain list wins before the engine.
+        assert_eq!(
+            super::decide_blocked(
+                "https://www.google-analytics.com/a.js",
+                &engine,
+                true,
+                &[],
+                None,
+                "script"
+            ),
+            Ok(Some(super::BlockSource::Bundled))
+        );
+        // Engine-only match reports the filter-list layer.
+        assert_eq!(
+            super::decide_blocked(
+                "https://ads.example/banner.js",
+                &engine,
+                true,
+                &[],
+                Some("https://news.example/"),
+                "script"
+            ),
+            Ok(Some(super::BlockSource::FilterList))
+        );
+        // Allowed: a $third-party rule does not fire first-party.
+        let tp = super::engine_from_texts(&["||ads.example^$third-party\n"]);
+        assert_eq!(
+            super::decide_blocked(
+                "https://ads.example/banner.js",
+                &tp,
+                true,
+                &[],
+                Some("https://ads.example/banner.js"),
+                "script"
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            super::decide_blocked(
+                "https://ads.example/banner.js",
+                &engine,
+                false,
+                &[],
+                None,
+                "script"
+            ),
+            Ok(None)
+        );
+        let off = ["news.example".to_string()];
+        assert_eq!(
+            super::decide_blocked(
+                "https://ads.example/banner.js",
+                &engine,
+                true,
+                &off,
+                Some("https://news.example/"),
+                "script"
+            ),
+            Ok(None)
+        );
     }
 
     #[test]

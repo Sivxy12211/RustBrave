@@ -28,7 +28,7 @@ const TABS_AND_TOOLBAR_H: f64 = 82.0;
 const FIND_BAR_H: f64 = 36.0;
 const HISTORY_PANEL_H: f64 = 320.0;
 const DL_PANEL_H: f64 = 320.0;
-const SHIELDS_PANEL_H: f64 = 288.0;
+const SHIELDS_PANEL_H: f64 = 384.0;
 
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo-256.png");
 const LOGO_RGBA: &[u8] = include_bytes!("../assets/logo-64.rgba");
@@ -146,7 +146,23 @@ struct Tab {
     loading: bool,
     media: MediaState,
     media_seen: bool,
-    page_blocked: u64,
+    /// Verified network blocks attributed to this tab (navigation
+    /// refusals + WebView2 interceptions + same-page HTTP proxy
+    /// blocks). Reset on each top-level navigation. Never fed by
+    /// page-guessed counters.
+    net_blocked: u64,
+    /// YouTube `adPlacements` deletions actually performed by the
+    /// page script for this tab's current page.
+    yt_strips: u64,
+    /// Cosmetic stylesheet rules currently installed for this page.
+    cosmetic_rules: u32,
+    /// Page script exception count reported by the injected script
+    /// (diagnostics only; message content is never collected).
+    js_errors: u64,
+    /// Unix seconds of the last top-level navigation; used to scope
+    /// proxy events (which know the page origin but not the tab)
+    /// to the current page.
+    nav_ts: u64,
 }
 
 impl Tab {
@@ -316,6 +332,7 @@ pub fn launch() -> u8 {
         match event {
             Event::UserEvent(user_event) => {
                 if app.handle_user_event(user_event) {
+                    app.flush_block_total();
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -333,6 +350,7 @@ pub fn launch() -> u8 {
                     if Some(window_id) == app.panel_id {
                         app.on_panel_close_requested();
                     } else if Some(window_id) == app.main_id {
+                        app.flush_block_total();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -648,7 +666,7 @@ impl App {
         }
         let (w_log, h_log) = match kind {
             PanelKind::History | PanelKind::Downloads => (720.0, 320.0),
-            PanelKind::Shields => (340.0, 288.0),
+            PanelKind::Shields => (340.0, 384.0),
             PanelKind::Suggest => (720.0, 330.0),
             PanelKind::Media => {
                 let rows = self.tabs.iter().filter(|t| t.media_seen).count() as f64;
@@ -825,7 +843,11 @@ impl App {
             loading: false,
             media: MediaState::default(),
             media_seen: false,
-            page_blocked: 0,
+            net_blocked: 0,
+            yt_strips: 0,
+            cosmetic_rules: 0,
+            js_errors: 0,
+            nav_ts: 0,
         });
         self.active = self.tabs.len() - 1;
         self.apply_visibility();
@@ -884,7 +906,11 @@ impl App {
             loading: false,
             media: MediaState::default(),
             media_seen: false,
-            page_blocked: 0,
+            net_blocked: 0,
+            yt_strips: 0,
+            cosmetic_rules: 0,
+            js_errors: 0,
+            nav_ts: 0,
         });
         self.active = self.tabs.len() - 1;
         self.apply_visibility();
@@ -1026,7 +1052,11 @@ impl App {
         let (title, is_incognito) = match self.tabs.iter_mut().find(|t| t.id == id) {
             Some(tab) => {
                 tab.url = url.to_string();
-                tab.page_blocked = 0;
+                tab.net_blocked = 0;
+                tab.yt_strips = 0;
+                tab.cosmetic_rules = 0;
+                tab.js_errors = 0;
+                tab.nav_ts = unix_secs();
                 tab.is_newtab = false;
                 (tab.title.clone(), tab.is_incognito)
             }
@@ -1060,31 +1090,42 @@ impl App {
             .get("t")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 4096 {
             return;
         }
+        let title: String = title.chars().take(512).collect();
         let is_active = self.active_tab().is_some_and(|t| t.id == id);
-        let (url_changed, is_incognito) = match self.tabs.iter_mut().find(|t| t.id == id) {
+        let (changed, is_incognito) = match self.tabs.iter_mut().find(|t| t.id == id) {
             Some(tab) => {
                 if tab.is_newtab {
                     return;
                 }
-                let changed = tab.url != url;
-                tab.url = url.to_string();
-                if !title.is_empty() {
-                    tab.title = title.to_string();
+                // The claimed URL comes from page script. Accept it
+                // only for the origin the navigation handler already
+                // put this tab on (that includes same-origin SPA
+                // route changes); anything else is spoofed history /
+                // address-bar poisoning and is ignored.
+                if !tab.url.is_empty() && origin_of(&tab.url) != origin_of(url) && tab.url != url {
+                    return;
                 }
-                (changed, tab.is_incognito)
+                let url_changed = tab.url != url;
+                let title_changed = !title.is_empty() && tab.title != title;
+                tab.url = url.to_string();
+                if title_changed {
+                    tab.title = title.clone();
+                }
+                (url_changed || title_changed, tab.is_incognito)
             }
             None => return,
         };
+        if !changed {
+            return;
+        }
         if core::should_record(is_incognito, url) {
-            self.store.touch_title(url, title);
+            self.store.touch_title(url, &title);
         }
         if is_active {
-            if url_changed {
-                self.apply_zoom();
-            }
+            self.apply_zoom();
             self.refresh_chrome();
         }
     }
@@ -1246,6 +1287,13 @@ impl App {
     }
 
     fn on_ipc(&mut self, from: Source, msg: &str) -> bool {
+        // Global bound: the largest legitimate payload is a cosmetic
+        // sweep (~4096 names x 256 chars of JSON) or a favicon data
+        // URL (700k). Anything bigger is dropped before parsing so a
+        // hostile page cannot force unbounded UI-thread allocations.
+        if msg.len() > 2_000_000 {
+            return false;
+        }
         let (cmd, rest) = msg.split_once('\t').map_or((msg, ""), |(c, r)| (c, r));
         match cmd {
             "page" => {
@@ -1269,8 +1317,16 @@ impl App {
             "suggest" => {
                 match from {
                     Source::Chrome => self.on_suggest_chrome(rest),
-                    Source::Tab(id) => self.reply_suggestions(Some(id), rest),
-                    Source::Panel => {}
+                    // Only the internal new-tab page may ask for local
+                    // suggestions. Ordinary web pages must never
+                    // receive history/bookmark data: any page script
+                    // can post IPC, so this gate is load-bearing.
+                    Source::Tab(id)
+                        if self.tab(id).is_some_and(|t| t.is_newtab && !t.is_settings) =>
+                    {
+                        self.reply_suggestions(Some(id), rest)
+                    }
+                    _ => {}
                 }
                 false
             }
@@ -1382,9 +1438,18 @@ impl App {
                 }
                 false
             }
-            "pageblocks" => {
+            "ytstrip" => {
                 if let Source::Tab(id) = from {
-                    self.on_page_blocks(id, rest);
+                    self.on_yt_strips(id, rest);
+                }
+                false
+            }
+            "jserr" => {
+                if let Source::Tab(id) = from
+                    && let Ok(n) = rest.trim().parse::<u64>()
+                    && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                {
+                    tab.js_errors = n.min(1_000_000);
                 }
                 false
             }
@@ -1582,33 +1647,36 @@ impl App {
     }
 
     /// Push blocker state into the page: cosmetic hide selectors for
-    /// this URL plus the active flag the YouTube player-API strip
-    /// checks on every fetch/XHR.
-    fn apply_page_blocking(&self, id: u64, url: &str) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
-            return;
-        };
-        let Some(view) = &tab.view else {
-            return;
-        };
+    /// this URL plus the active flag the page script consults
+    /// (cosmetic sweep and the YouTube player-API strip; the flag is
+    /// initialised to `true` by PAGE_SCRIPT itself so early player
+    /// requests are already gated correctly before this push).
+    fn apply_page_blocking(&mut self, id: u64, url: &str) {
         let host = favicon::keyed_host(url);
         let (enabled, shields_off) = {
             let s = self.shared_block.lock().unwrap_or_else(|p| p.into_inner());
             (s.enabled, s.shields_off.clone())
         };
         let active = enabled && !shields_off.iter().any(|h| h == &host);
-        let css = if active {
+        let (css, rules) = if active {
             let eng = core::lock_engine(&self.adblock_engine);
-            core::url_cosmetic(&eng, url).css
+            let res = core::url_cosmetic(&eng, url);
+            (res.css, res.rules)
         } else {
-            String::new()
+            (String::new(), 0)
         };
-        let _ = view.evaluate_script(&format!(
-            "window.__rbAdblockActive={};if(window.__rbApplyCosmeticCss)window.__rbApplyCosmeticCss({},{})",
-            active,
-            js_json(&css),
-            js_json(&url)
-        ));
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        tab.cosmetic_rules = rules as u32;
+        if let Some(view) = &tab.view {
+            let _ = view.evaluate_script(&format!(
+                "window.__rbAdblockActive={};if(window.__rbApplyCosmeticCss)window.__rbApplyCosmeticCss({},{})",
+                active,
+                js_json(&css),
+                js_json(&url)
+            ));
+        }
     }
 
     /// Cosmetic reply path: the page asks for the stylesheet for its own
@@ -1621,39 +1689,46 @@ impl App {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return;
         }
-        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        let Some(view) = &tab.view else {
+        if self.tabs[idx].view.is_none() {
             return;
-        };
+        }
         let host = favicon::keyed_host(url);
         let (enabled, shields_off) = {
             let s = self.shared_block.lock().unwrap_or_else(|p| p.into_inner());
             (s.enabled, s.shields_off.clone())
         };
         let active = enabled && !shields_off.iter().any(|h| h == &host);
-        let css = if active {
+        let (css, rules) = if active {
             let eng = core::lock_engine(&self.adblock_engine);
             let res = core::url_cosmetic(&eng, url);
-            match sweep {
+            let mut rules = res.rules;
+            let css = match sweep {
                 Some((classes, ids)) if !res.generichide => {
-                    let generic = core::generic_cosmetic_css(&eng, &classes, &ids, &res.exceptions);
+                    let (generic, generic_rules) =
+                        core::generic_cosmetic_css(&eng, &classes, &ids, &res.exceptions);
+                    rules += generic_rules;
                     let mut all = res.css;
                     all.push_str(&generic);
                     all
                 }
                 _ => res.css,
-            }
+            };
+            (css, rules)
         } else {
-            String::new()
+            (String::new(), 0)
         };
-        let _ = view.evaluate_script(&format!(
-            "window.__rbAdblockActive={};if(window.__rbApplyCosmeticCss)window.__rbApplyCosmeticCss({},{})",
-            active,
-            js_json(&css),
-            js_json(&url)
-        ));
+        self.tabs[idx].cosmetic_rules = rules as u32;
+        if let Some(view) = &self.tabs[idx].view {
+            let _ = view.evaluate_script(&format!(
+                "window.__rbAdblockActive={};if(window.__rbApplyCosmeticCss)window.__rbApplyCosmeticCss({},{})",
+                active,
+                js_json(&css),
+                js_json(&url)
+            ));
+        }
     }
 
     fn on_cosmetic_sweep(&mut self, id: u64, payload: &str) {
@@ -1682,13 +1757,20 @@ impl App {
         self.cosmetic_reply(id, &url, Some((classes, ids)));
     }
 
-    fn on_page_blocks(&mut self, id: u64, rest: &str) {
+    /// Page-script report of YouTube `adPlacements` deletions it
+    /// actually performed (cumulative for the current page). This is
+    /// a factual page-side count of performed modifications — unlike
+    /// the removed `pageblocks` heuristic, nothing is inferred.
+    fn on_yt_strips(&mut self, id: u64, rest: &str) {
         if let Ok(n) = rest.trim().parse::<u64>()
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
         {
-            tab.page_blocked = n.min(1_000_000);
-            if self.shields_open {
-                self.refresh_chrome();
+            let n = n.min(1_000_000);
+            if tab.yt_strips != n {
+                tab.yt_strips = n;
+                if self.shields_open {
+                    self.refresh_chrome();
+                }
             }
         }
     }
@@ -1723,8 +1805,25 @@ impl App {
         settings.blocker = value;
         settings.blocked_total = self.blocked_total_now();
         let _ = settings.save_default();
+        // Re-push page state (active flag + cosmetic CSS) to open
+        // pages now; proxy enforcement is already immediate, and
+        // without this the page side lags until the next navigation.
+        self.repush_all_page_blocking();
         self.refresh_chrome();
         self.update_settings_pages();
+    }
+
+    /// Re-apply page-level blocking state to every loaded tab.
+    fn repush_all_page_blocking(&mut self) {
+        let targets: Vec<(u64, String)> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_newtab && !t.is_settings && !t.url.is_empty())
+            .map(|t| (t.id, t.url.clone()))
+            .collect();
+        for (id, url) in targets {
+            self.apply_page_blocking(id, &url);
+        }
     }
 
     fn apply_suggest_setting(&mut self, value: &str) {
@@ -1744,6 +1843,9 @@ impl App {
     /// search box (`Some(tab)`). The payload echoes the query so the page
     /// can drop stale answers.
     fn reply_suggestions(&self, tab: Option<u64>, query: &str) {
+        // Incognito new tabs get no local or remote suggestions:
+        // normal-profile history must never surface there.
+        let incognito = tab.is_some_and(|id| self.tab(id).is_some_and(|t| t.is_incognito));
         let view = match tab {
             Some(id) => self.tab(id).and_then(|t| t.view.as_ref()),
             None => self.chrome.as_ref(),
@@ -1751,12 +1853,16 @@ impl App {
         let Some(view) = view else {
             return;
         };
-        let items: Vec<serde_json::Value> =
+        let items: Vec<serde_json::Value> = if incognito {
+            Vec::new()
+        } else {
             core::suggestions(&self.store.bookmarks, &self.store.history, query, 8)
                 .iter()
                 .map(|s| serde_json::json!({"t": s.title, "u": s.url, "k": s.kind.as_str()}))
-                .collect();
-        let remote = self.suggest_remote && self.settings_engine != core::SearchEngine::Brave;
+                .collect()
+        };
+        let remote =
+            !incognito && self.suggest_remote && self.settings_engine != core::SearchEngine::Brave;
         let payload = serde_json::json!({
             "for": query,
             "items": items,
@@ -1979,6 +2085,7 @@ impl App {
             state.shields_off.iter().any(|h| h == &host)
         };
         self.set_shields_down(&host, !down_now);
+        self.repush_all_page_blocking();
         self.refresh_chrome();
     }
 
@@ -2029,23 +2136,64 @@ impl App {
     }
 
     fn shields_payload(&self) -> serde_json::Value {
-        let (enabled, total, shields_off) = {
+        let (enabled, total, session, shields_off) = {
             let s = self.shared_block.lock().unwrap_or_else(|p| p.into_inner());
-            (s.enabled, s.total, s.shields_off.clone())
+            (s.enabled, s.total, s.session, s.shields_off.clone())
         };
-        let (host, down, page) = match self.active_tab() {
+        let events = crate::proxy::events_snapshot(&self.shared_block);
+        let (host, down, net, cosmetic, yt, jserr, recent) = match self.active_tab() {
             Some(tab) if !tab.is_newtab && !tab.is_settings => {
                 let host = favicon::keyed_host(&tab.url);
                 let down = shields_off.iter().any(|h| h == &host);
-                (host, down, tab.page_blocked)
+                // Verified network events attributable to this page:
+                // tab-attributed (navigation/WebView2) or HTTP proxy
+                // events whose Referer origin is this page, at or
+                // after the tab's last top-level navigation.
+                let mut net = 0u64;
+                let mut recent: Vec<serde_json::Value> = Vec::new();
+                for ev in events.iter().rev() {
+                    if ev.category != "network" || ev.ts < tab.nav_ts {
+                        continue;
+                    }
+                    let mine = ev.tab_id == Some(tab.id)
+                        || (!ev.page_origin.is_empty() && ev.page_origin == host);
+                    if !mine {
+                        continue;
+                    }
+                    net += 1;
+                    if recent.len() < 8 {
+                        recent.push(serde_json::json!({
+                            "h": ev.dest_host,
+                            "t": ev.resource_type,
+                            "s": ev.source,
+                        }));
+                    }
+                }
+                // Tab-attributed blocks are also kept on the tab for
+                // the moments events rotate out of the retained log.
+                let net = net.max(tab.net_blocked);
+                (
+                    host,
+                    down,
+                    net,
+                    tab.cosmetic_rules,
+                    tab.yt_strips,
+                    tab.js_errors,
+                    recent,
+                )
             }
-            _ => (String::new(), false, 0),
+            _ => (String::new(), false, 0, 0, 0, 0, Vec::new()),
         };
         serde_json::json!({
             "host": host,
             "down": down,
             "on": enabled,
-            "page": page,
+            "net": net,
+            "cosmetic": cosmetic,
+            "yt": yt,
+            "jserr": jserr,
+            "recent": recent,
+            "session": session,
             "total": total,
         })
     }
@@ -2436,6 +2584,27 @@ fn downloads_dir() -> PathBuf {
     std::env::temp_dir().join("rustbrave-downloads")
 }
 
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Scheme+authority prefix of an http(s) URL, lowercased ("" when
+/// neither side parses). Used to validate page-reported URLs
+/// against the navigation-handler-authoritative tab URL.
+fn origin_of(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        rest[..end].to_ascii_lowercase()
+    )
+}
+
 fn format_size(n: u64) -> String {
     if n < 1024 {
         format!("{n} B")
@@ -2653,18 +2822,28 @@ fn build_tab(
             let _ = load_proxy.send_event(UserEvent::PageLoad { tab: id, started });
         })
         .with_navigation_handler(move |url: String| {
-            let blocked = {
+            let decision = {
                 let (on, off) = {
                     let s = nav_block.lock().unwrap_or_else(|p| p.into_inner());
                     (s.enabled, s.shields_off.clone())
                 };
                 let eng = core::lock_engine(&nav_engine);
-                matches!(
-                    core::blocked_governed(&url, &eng, on, &off, Some(&url), "document"),
-                    Ok(true)
-                )
+                core::decide_blocked(&url, &eng, on, &off, Some(&url), "document")
             };
-            if blocked {
+            if let Ok(Some(source)) = decision {
+                // Verified, tab-attributed network block: the
+                // navigation is refused here and counted alongside
+                // proxy blocks (never inferred later by page script).
+                crate::proxy::record_block(
+                    &nav_block,
+                    Some(id),
+                    &favicon::keyed_host(&url),
+                    &favicon::keyed_host(&url),
+                    "document",
+                    source.label(),
+                    "navigation",
+                    "network",
+                );
                 return false;
             }
             let _ = nav_proxy.send_event(UserEvent::Navigated { tab: id, url });
@@ -2895,7 +3074,9 @@ fn ext_mime(ext: &str) -> &'static str {
 }
 
 const PAGE_SCRIPT: &str = r###"try{
-var rbEmpty=0,rbFavDone='',rbThemeName='light';
+window.__rbAdblockActive=true;
+var rbEmpty=0,rbFavDone='',rbThemeName='light',rbYtCount=0,rbJsErr=0,rbJsErrLast=0,rbPageLast='';
+function rbYtStrip(){try{rbYtCount++;window.ipc.postMessage('ytstrip\t'+rbYtCount);}catch(e){}}
 window.rbSetTheme=function(n){rbThemeName=n;var ov=document.getElementById('rb-error');if(ov){ov.style.background=(n==='dark')?'#171410':'#fffdf8';ov.style.color=(n==='dark')?'#f2ead9':'#201a15';}};
 function rbFavExtract(){try{
 if(!(location.href.indexOf('http')===0)||window.__rbNoFav)return;
@@ -2906,12 +3087,12 @@ if(b.size>500000){window.__rbNoFav=true;return;}
 var f=new FileReader();f.onload=function(){try{if(f.result&&f.result.length<700000)window.ipc.postMessage('fav\t'+f.result);}catch(e){}};f.readAsDataURL(b);}).catch(function(){});
 }catch(e){}}
 setInterval(function(){try{
-var loc=location.href||'';
-window.ipc.postMessage('page\t'+JSON.stringify({u:loc,t:document.title||''}));
+var loc=location.href||'';var ttl=document.title||'';var pk=loc+'\n'+ttl;
+if(pk!==rbPageLast){rbPageLast=pk;window.ipc.postMessage('page\t'+JSON.stringify({u:loc,t:ttl}));}
 rbCosmeticRequest();if(document.readyState==='complete'&&loc!==rbCosInitFor){rbCosInitFor=loc;rbCosmeticSweep();}
 if(document.readyState==='complete'&&loc!==rbFavDone){rbFavDone=loc;window.__rbNoFav=false;rbFavExtract();}
 var ov=document.getElementById('rb-error');
-if(loc.indexOf('http')===0&&document.body&&document.body.children.length===0){rbEmpty++;if(rbEmpty>=6&&!ov){var dark=(rbThemeName==='dark');var d=document.createElement('div');d.id='rb-error';d.style.cssText='position:fixed;inset:0;background:'+(dark?'#171410':'#fffdf8')+';color:'+(dark?'#f2ead9':'#201a15')+';font-family:Segoe UI,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2147483647;text-align:center;padding:24px';var h=document.createElement('h2');h.textContent='Cannot reach this page';d.appendChild(h);var p=document.createElement('p');p.textContent=loc;d.appendChild(p);var b=document.createElement('button');b.textContent='Retry';b.style.cssText='padding:10px 22px;border-radius:20px;border:none;background:'+(dark?'#ff8a3d':'#c14e08')+';color:'+(dark?'#2a1503':'#ffffff')+';font-size:15px;cursor:pointer';b.onclick=function(){location.reload();};d.appendChild(b);document.body.appendChild(d);}}else{rbEmpty=0;if(ov)ov.remove();}
+if(loc.indexOf('http')===0&&document.body&&document.body.children.length===0){rbEmpty++;if(rbEmpty>=10&&!ov&&document.readyState==='complete'){var dark=(rbThemeName==='dark');var d=document.createElement('div');d.id='rb-error';d.style.cssText='position:fixed;inset:0;background:'+(dark?'#171410':'#fffdf8')+';color:'+(dark?'#f2ead9':'#201a15')+';font-family:Segoe UI,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2147483647;text-align:center;padding:24px';var h=document.createElement('h2');h.textContent='Cannot reach this page';d.appendChild(h);var p=document.createElement('p');p.textContent=loc;d.appendChild(p);var b=document.createElement('button');b.textContent='Retry';b.style.cssText='padding:10px 22px;border-radius:20px;border:none;background:'+(dark?'#ff8a3d':'#c14e08')+';color:'+(dark?'#2a1503':'#ffffff')+';font-size:15px;cursor:pointer';b.onclick=function(){location.reload();};d.appendChild(b);document.body.appendChild(d);}}else{rbEmpty=0;if(ov)ov.remove();}
 }catch(e){}},700);
 window.addEventListener('keydown',function(e){try{if(!e.ctrlKey||e.altKey)return;var k=(e.key||'').toLowerCase();var m=null;if(k==='t')m='newtab';else if(k==='w')m='closetab';else if(k==='l')m='focusaddr';else if(k==='f')m='find';else if(k==='n'&&e.shiftKey)m='incognito';else if(k==='tab')m=e.shiftKey?'cycleprev':'cyclenext';if(m){e.preventDefault();window.ipc.postMessage('key\t'+m);}}catch(err){}});
 var rbMediaLast='';function rbMediaScan(){try{
@@ -2922,13 +3103,13 @@ var s=JSON.stringify({p:playing?1:0,m:muted?1:0,v:vol,t:title});
 if(s!==rbMediaLast){rbMediaLast=s;window.ipc.postMessage('media\t'+s);}
 }catch(e){}}
 document.addEventListener('mousedown',function(){try{window.ipc.postMessage('paneloutside');}catch(e){}},true);
-try{var rbMo=new MutationObserver(function(){rbMediaScan();});var rbObs=function(){try{rbMo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}};if(document.documentElement)rbObs();else document.addEventListener('DOMContentLoaded',rbObs);}catch(e){}
+try{var rbMoT=0;var rbMo=new MutationObserver(function(){try{if(rbMoT)clearTimeout(rbMoT);rbMoT=setTimeout(rbMediaScan,400);}catch(e){}});var rbObs=function(){try{rbMo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}};if(document.documentElement)rbObs();else document.addEventListener('DOMContentLoaded',rbObs);}catch(e){}
 ['play','pause','volumechange','ended'].forEach(function(n){document.addEventListener(n,function(){rbMediaScan();},true);});
 setInterval(rbMediaScan,1000);
-var rbBlocked=0,rbSeen={};
-function rbCount(u){try{var now=Date.now();if(rbSeen[u]&&now-rbSeen[u]<3000)return;rbSeen[u]=now;rbBlocked++;window.ipc.postMessage('pageblocks\t'+rbBlocked);}catch(e){}}
-try{var rbPo=new PerformanceObserver(function(list){try{list.getEntries().forEach(function(en){if(en.transferSize===0&&en.decodedBodySize===0&&en.duration>0&&en.name.indexOf('http')===0){try{if(new URL(en.name).host!==location.host)rbCount(en.name);}catch(x){}}});}catch(e){}});rbPo.observe({type:'resource',buffered:true});}catch(e){}
-document.addEventListener('error',function(ev){try{var t=ev.target;if(t&&(t.tagName==='IMG'||t.tagName==='SCRIPT'||t.tagName==='LINK')){var u=t.src||t.href||'';if(u.indexOf('http')===0&&new URL(u).host!==location.host)rbCount(u);}}catch(e){}},true);
+// Diagnostics only: count page script exceptions (message content
+// is never collected). Resource-load failures are NOT counted here:
+// whether a request was blocked is decided and recorded in Rust.
+window.addEventListener('error',function(){try{rbJsErr++;var now=Date.now();if(now-rbJsErrLast>2000){rbJsErrLast=now;window.ipc.postMessage('jserr\t'+rbJsErr);}}catch(e){}});
 window.__rbApplyCosmeticCss=function(css,forUrl){try{
 if(forUrl&&location.href!==forUrl)return;
 var st=document.getElementById('rb-cosmetic');
@@ -2936,10 +3117,10 @@ if(!css){if(st)st.remove();return;}
 var apply=function(){try{var el=document.getElementById('rb-cosmetic');if(!el){el=document.createElement('style');el.id='rb-cosmetic';(document.head||document.documentElement).appendChild(el);}if(el.textContent!==css)el.textContent=css;}catch(e){}};
 if(document.head)apply();else{var rbCo=new MutationObserver(function(){if(document.head){rbCo.disconnect();apply();}});try{rbCo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}document.addEventListener('DOMContentLoaded',function(){apply();},{once:true});}
 }catch(e){}};
-var rbCosUrl='',rbCosInitFor='',rbSweepKey='',rbSweepTimer=0;
+var rbCosUrl='',rbCosInitFor='',rbSweepKey='',rbSweepTimer=0,rbSweepLast=0;
 function rbCosmeticRequest(){try{var loc=location.href||'';if(loc.indexOf('http')!==0||loc===rbCosUrl)return;rbCosUrl=loc;rbSweepKey='';window.ipc.postMessage('cosmetic\t'+loc);}catch(e){}}
 function rbCosmeticSweep(){try{
-var loc=location.href||'';if(loc.indexOf('http')!==0||window.__rbAdblockActive===false||document.readyState!=='complete')return;
+var loc=location.href||'';if(loc.indexOf('http')!==0||!window.__rbAdblockActive||document.readyState!=='complete')return;var rbNow=Date.now();if(rbNow-rbSweepLast<2000)return;rbSweepLast=rbNow;
 var els=document.querySelectorAll('*');if(!els.length)return;
 var cs={},is2={},n=0;
 for(var i=0;i<els.length&&n<6000;i++){var e=els[i];n++;try{if(e.className&&typeof e.className==='string'){var parts=e.className.split(/\s+/);for(var j=0;j<parts.length;j++){if(parts[j])cs[parts[j]]=1;}}}catch(x){}try{if(e.id)is2[e.id]=1;}catch(x){}}
@@ -2952,15 +3133,15 @@ function rbCosmeticSweepSoon(){try{if(rbSweepTimer)clearTimeout(rbSweepTimer);rb
 try{var rbCosMo=new MutationObserver(function(){rbCosmeticSweepSoon();});var rbCosObs=function(){try{rbCosMo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}};if(document.documentElement)rbCosObs();else document.addEventListener('DOMContentLoaded',rbCosObs,{once:true});}catch(e){}
 rbCosmeticRequest();
 try{if(/(^|\.)youtube\.com$/.test(location.hostname)){
-try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,get:function(){return this.__rbYtResp;},set:function(v){try{if(v&&v.adPlacements){delete v.adPlacements;}}catch(e){}this.__rbYtResp=v;}});}catch(e){}
+try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,get:function(){return this.__rbYtResp;},set:function(v){try{if(window.__rbAdblockActive&&v&&v.adPlacements){delete v.adPlacements;rbYtStrip();}}catch(e){}this.__rbYtResp=v;}});}catch(e){}
 var rbOrigFetch=window.fetch;
 if(rbOrigFetch){window.fetch=function(){var a=arguments,u='';try{u=String((a[0]&&a[0].url)||a[0]||'');}catch(e){}
 var p=rbOrigFetch.apply(this,a);
-if(u.indexOf('/youtubei/')>=0){return p.then(function(res){try{return res.clone().json().then(function(j){try{if(j&&j.adPlacements){delete j.adPlacements;return new Response(JSON.stringify(j),{status:res.status,headers:{'Content-Type':'application/json'}});}}catch(e){}return res;},function(){return res;});}catch(e){return res;}});}
+if(window.__rbAdblockActive&&u.indexOf('/youtubei/')>=0){return p.then(function(res){try{return res.clone().json().then(function(j){try{if(j&&j.adPlacements){delete j.adPlacements;rbYtStrip();return new Response(JSON.stringify(j),{status:res.status,headers:{'Content-Type':'application/json'}});}}catch(e){}return res;},function(){return res;});}catch(e){return res;}});}
 return p;};}
 try{var rbXhrOpen=XMLHttpRequest.prototype.open,rbXhrSend=XMLHttpRequest.prototype.send;
 XMLHttpRequest.prototype.open=function(m,u){try{this.__rbUrl=String(u||'');}catch(e){}return rbXhrOpen.apply(this,arguments);};
-XMLHttpRequest.prototype.send=function(){var self=this;try{if(self.__rbUrl&&self.__rbUrl.indexOf('/youtubei/')>=0&&(self.responseType===''||self.responseType==='text')){self.addEventListener('load',function(){try{var t=self.responseText;if(t&&t.indexOf('adPlacements')>=0){var j=JSON.parse(t);if(j&&j.adPlacements){delete j.adPlacements;var txt=JSON.stringify(j);Object.defineProperty(self,'responseText',{configurable:true,get:function(){return txt;}});}}}catch(e){}});}}catch(e){}return rbXhrSend.apply(this,arguments);};}
+XMLHttpRequest.prototype.send=function(){var self=this;try{if(window.__rbAdblockActive&&self.__rbUrl&&self.__rbUrl.indexOf('/youtubei/')>=0&&(self.responseType===''||self.responseType==='text')){self.addEventListener('load',function(){try{var t=self.responseText;if(t&&t.indexOf('adPlacements')>=0){var j=JSON.parse(t);if(j&&j.adPlacements){delete j.adPlacements;rbYtStrip();var txt=JSON.stringify(j);Object.defineProperty(self,'responseText',{configurable:true,get:function(){return txt;}});}}}catch(e){}});}}catch(e){}return rbXhrSend.apply(this,arguments);};}
 catch(e){}
 }}catch(e){}
 var rbWheelAcc=0,rbWheelTimer=0;
@@ -3071,6 +3252,7 @@ body{display:flex;flex-direction:column;transition:background-color .22s ease-ou
 .ssub{color:var(--fg-dim);font-size:12.5px;margin:3px 0 12px 30px}
 .sstat{background:var(--hover);border-radius:10px;padding:10px 12px;font-size:13.5px;text-align:center;margin-bottom:10px}
 .sstat b{font-size:16px}
+.sev{font-size:12px;color:var(--fg-dim);padding:2px 2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .snote{color:var(--fg-dim);font-size:12px;line-height:1.5;text-align:center;margin-top:8px}
 .sadv{display:flex;align-items:center;gap:8px;width:100%;padding:10px 2px 2px;background:none;border:none;border-top:1px solid var(--border);color:var(--fg);font-size:13px;cursor:pointer;margin-top:12px;text-align:left}
 .sadv:hover{background:var(--hover)}
@@ -3197,8 +3379,13 @@ var inp=document.createElement('input');inp.type='checkbox';inp.checked=!d.down;
 inp.onchange=function(){rbIpc('shieldtoggle');};
 var tr=document.createElement('span');tr.className='track';lab.appendChild(inp);lab.appendChild(tr);head.appendChild(lab);p.appendChild(head);
 var sub=document.createElement('div');sub.className='ssub';sub.textContent=d.down?'Shields down for this site':'Shields up for this site';p.appendChild(sub);
-var st=document.createElement('div');st.className='sstat';var bn=document.createElement('b');bn.textContent=d.page;st.appendChild(bn);st.appendChild(document.createTextNode(' trackers, ads and more blocked on this page'));p.appendChild(st);
-var tot=document.createElement('div');tot.className='snote';tot.textContent=d.total+' blocked all time';p.appendChild(tot);
+function stat(label,val){var st=document.createElement('div');st.className='sstat';var bn=document.createElement('b');bn.textContent=val;st.appendChild(bn);st.appendChild(document.createTextNode(' '+label));p.appendChild(st);}
+stat('network requests blocked on this page',d.net||0);
+stat('cosmetic filters applied',d.cosmetic||0);
+if(d.yt)stat('YouTube ad placements stripped',d.yt);
+if(d.recent&&d.recent.length){var rh=document.createElement('div');rh.className='snote';rh.textContent='Recently blocked:';p.appendChild(rh);d.recent.forEach(function(r){var row=document.createElement('div');row.className='sev';row.textContent=r.h+' \u00B7 '+r.t+' \u00B7 '+r.s;p.appendChild(row);});}
+var tot=document.createElement('div');tot.className='snote';tot.textContent=d.total+' verified network blocks all time ('+(d.session||0)+' this session). Per-page counts include only blocks attributable to this page.';p.appendChild(tot);
+if(d.jserr){var je=document.createElement('div');je.className='snote';je.textContent='Page script errors seen: '+d.jserr+' (diagnostics)';p.appendChild(je);}
 if(!d.on){var off=document.createElement('div');off.className='snote';off.textContent='The blocker is off - turn it on in Settings.';p.appendChild(off);}
 var note=document.createElement('div');note.className='snote';note.textContent='If this site seems broken, try Shields down.';p.appendChild(note);
 var adv=document.createElement('button');adv.className='sadv';adv.innerHTML='<svg class="ic"><use href="#i-settings"/></svg>';var as=document.createElement('span');as.textContent='Advanced options';adv.appendChild(as);var ch=document.createElement('span');ch.textContent='>';adv.appendChild(ch);adv.onclick=function(){rbIpc('settings');};p.appendChild(adv);
@@ -3258,6 +3445,7 @@ body{margin:0;background:var(--panel);color:var(--fg);font-family:'Segoe UI',sys
 .ssub{color:var(--fg-dim);font-size:12.5px;margin:3px 0 12px 30px}
 .sstat{background:var(--hover);border-radius:10px;padding:10px 12px;font-size:13.5px;text-align:center;margin-bottom:10px}
 .sstat b{font-size:16px}
+.sev{font-size:12px;color:var(--fg-dim);padding:2px 2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .snote{color:var(--fg-dim);font-size:12px;line-height:1.5;text-align:center;margin-top:8px}
 .sadv{display:flex;align-items:center;gap:8px;width:100%;padding:10px 2px 2px;background:none;border:none;border-top:1px solid var(--border);color:var(--fg);font-size:13px;cursor:pointer;margin-top:12px;text-align:left}
 .sadv:hover{background:var(--hover)}
@@ -3304,8 +3492,13 @@ var inp=document.createElement('input');inp.type='checkbox';inp.checked=!d.down;
 inp.onchange=function(){rbIpc('shieldtoggle');};
 var tr=document.createElement('span');tr.className='track';lab.appendChild(inp);lab.appendChild(tr);head.appendChild(lab);p.appendChild(head);
 var sub=document.createElement('div');sub.className='ssub';sub.textContent=d.down?'Shields down for this site':'Shields up for this site';p.appendChild(sub);
-var st=document.createElement('div');st.className='sstat';var bn=document.createElement('b');bn.textContent=d.page;st.appendChild(bn);st.appendChild(document.createTextNode(' trackers, ads and more blocked on this page'));p.appendChild(st);
-var tot=document.createElement('div');tot.className='snote';tot.textContent=d.total+' blocked all time';p.appendChild(tot);
+function stat(label,val){var st=document.createElement('div');st.className='sstat';var bn=document.createElement('b');bn.textContent=val;st.appendChild(bn);st.appendChild(document.createTextNode(' '+label));p.appendChild(st);}
+stat('network requests blocked on this page',d.net||0);
+stat('cosmetic filters applied',d.cosmetic||0);
+if(d.yt)stat('YouTube ad placements stripped',d.yt);
+if(d.recent&&d.recent.length){var rh=document.createElement('div');rh.className='snote';rh.textContent='Recently blocked:';p.appendChild(rh);d.recent.forEach(function(r){var row=document.createElement('div');row.className='sev';row.textContent=r.h+' \u00B7 '+r.t+' \u00B7 '+r.s;p.appendChild(row);});}
+var tot=document.createElement('div');tot.className='snote';tot.textContent=d.total+' verified network blocks all time ('+(d.session||0)+' this session). Per-page counts include only blocks attributable to this page.';p.appendChild(tot);
+if(d.jserr){var je=document.createElement('div');je.className='snote';je.textContent='Page script errors seen: '+d.jserr+' (diagnostics)';p.appendChild(je);}
 if(!d.on){var off=document.createElement('div');off.className='snote';off.textContent='The blocker is off - turn it on in Settings.';p.appendChild(off);}
 var note=document.createElement('div');note.className='snote';note.textContent='If this site seems broken, try Shields down.';p.appendChild(note);
 var adv=document.createElement('button');adv.className='sadv';adv.innerHTML='<svg class="ic"><use href="#i-settings"/></svg>';var as=document.createElement('span');as.textContent='Advanced options';adv.appendChild(as);var ch=document.createElement('span');ch.textContent='>';adv.appendChild(ch);adv.onclick=function(){rbIpc('settings');};p.appendChild(adv);

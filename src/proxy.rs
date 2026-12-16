@@ -5,10 +5,12 @@
 //! Blocked requests get an empty `403 Forbidden`. Everything else is
 //! forwarded or tunneled with std only.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core;
 
@@ -20,16 +22,53 @@ const BAD_REQUEST: &[u8] =
 const BAD_GATEWAY: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// One verified filtering event: a real decision this browser made
+/// and enforced (a request answered 403 / refused, a YouTube
+/// `adPlacements` field actually deleted by the page script). Every
+/// number the Shields UI shows is derived from these events plus the
+/// counters below — nothing is inferred from page-visible failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockEvent {
+    pub id: u64,
+    /// Unix seconds when the decision was enforced.
+    pub ts: u64,
+    /// Tab that initiated the request, when known. Proxy CONNECT
+    /// tunnels carry no origin, so their events have `None` here and
+    /// an empty `page_origin` — they count toward the lifetime total
+    /// but are not attributed to any page.
+    pub tab_id: Option<u64>,
+    /// Keyed host of the initiating page, or "" when unattributable.
+    pub page_origin: String,
+    /// Keyed host of the blocked destination.
+    pub dest_host: String,
+    /// Resource type ("script", "image", "other", "document", ...).
+    pub resource_type: String,
+    /// Why: bundled list / filter rule / YouTube strip.
+    pub source: String,
+    /// Enforcement point: "proxy-http" | "proxy-connect" |
+    /// "navigation" | "webview2" | "page-script".
+    pub via: &'static str,
+    /// Category: "network" (counted in the lifetime total) or
+    /// "youtube" (reported separately, never merged into network).
+    pub category: &'static str,
+}
+
+/// Retained event history cap (oldest dropped).
+const MAX_EVENTS: usize = 1000;
+
 /// Live blocker state shared between the UI thread (toggles, totals
 /// display, settings flush) and the proxy worker threads.
 #[derive(Debug)]
 pub struct BlockState {
     pub enabled: bool,
     pub shields_off: Vec<String>,
-    /// Lifetime blocked total (seeded from settings at startup).
+    /// Lifetime verified network blocks (seeded from settings).
     pub total: u64,
-    /// Blocked since this process started.
+    /// Verified network blocks since this process started.
     pub session: u64,
+    /// Recent verified events, oldest first.
+    pub events: VecDeque<BlockEvent>,
+    pub next_event_id: u64,
 }
 
 pub type SharedBlock = Arc<Mutex<BlockState>>;
@@ -40,6 +79,8 @@ pub fn new_shared(enabled: bool, shields_off: Vec<String>, total: u64) -> Shared
         shields_off,
         total,
         session: 0,
+        events: VecDeque::new(),
+        next_event_id: 1,
     }))
 }
 
@@ -56,19 +97,62 @@ fn governed(
     url: &str,
     origin_url: Option<&str>,
     resource_type: &str,
-) -> Result<bool, ()> {
+) -> Result<Option<core::BlockSource>, ()> {
     let (enabled, shields_off) = {
         let state = lock_state(shared);
         (state.enabled, state.shields_off.clone())
     };
     let eng = core::lock_engine(engine);
-    core::blocked_governed(url, &eng, enabled, &shields_off, origin_url, resource_type)
+    core::decide_blocked(url, &eng, enabled, &shields_off, origin_url, resource_type)
 }
 
-fn note_blocked(shared: &SharedBlock) {
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Record one verified filtering event. Network-category events also
+/// increment the lifetime/session totals; other categories (YouTube
+/// page-script strips) are retained for display but never merged
+/// into the network total.
+#[allow(clippy::too_many_arguments)]
+pub fn record_block(
+    shared: &SharedBlock,
+    tab_id: Option<u64>,
+    page_origin: &str,
+    dest_host: &str,
+    resource_type: &str,
+    source: &str,
+    via: &'static str,
+    category: &'static str,
+) {
     let mut state = lock_state(shared);
-    state.total += 1;
-    state.session += 1;
+    if category == "network" {
+        state.total += 1;
+        state.session += 1;
+    }
+    let id = state.next_event_id;
+    state.next_event_id += 1;
+    state.events.push_back(BlockEvent {
+        id,
+        ts: now_secs(),
+        tab_id,
+        page_origin: page_origin.to_string(),
+        dest_host: dest_host.to_string(),
+        resource_type: resource_type.to_string(),
+        source: source.to_string(),
+        via,
+        category,
+    });
+    while state.events.len() > MAX_EVENTS {
+        state.events.pop_front();
+    }
+}
+
+/// Snapshot of retained events, oldest first.
+pub fn events_snapshot(shared: &SharedBlock) -> Vec<BlockEvent> {
+    lock_state(shared).events.iter().cloned().collect()
 }
 
 pub struct ProxyHandle {
@@ -102,9 +186,14 @@ fn handle(
     engine: &core::SharedEngine,
     shared: &SharedBlock,
 ) -> io::Result<()> {
+    // Bound the head-read phase only: a slow-loris client must not pin
+    // a worker thread forever. Cleared once the head is parsed so
+    // long-lived tunnels (WebSockets, SSE, streaming) are unaffected.
+    let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
     let Some(raw) = read_head(&mut client)? else {
         return Ok(());
     };
+    let _ = client.set_read_timeout(None);
     let Some((head, body)) = split_head(&raw) else {
         return client.write_all(BAD_REQUEST);
     };
@@ -129,15 +218,26 @@ fn connect_tunnel(
     let url = format!("https://{target}/");
     // No Referer exists inside a CONNECT tunnel: empty source (the
     // engine treats it as third-party, matching real subresources).
+    // The event therefore has no page attribution — counted in the
+    // lifetime total, unattributed to any tab (see BlockEvent docs).
     match governed(shared, engine, &url, None, "other") {
-        Ok(true) => {
-            note_blocked(shared);
+        Ok(Some(source)) => {
+            record_block(
+                shared,
+                None,
+                "",
+                &crate::favicon::keyed_host(&url),
+                "other",
+                source.label(),
+                "proxy-connect",
+                "network",
+            );
             return client.write_all(FORBIDDEN);
         }
         Err(()) => return client.write_all(BAD_REQUEST),
-        Ok(false) => {}
+        Ok(None) => {}
     }
-    let Ok(mut server) = TcpStream::connect(target) else {
+    let Ok(mut server) = dial(target) else {
         return client.write_all(BAD_GATEWAY);
     };
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
@@ -161,24 +261,46 @@ fn forward_http(
     let Some((scheme, authority, origin)) = split_target(target) else {
         return client.write_all(BAD_REQUEST);
     };
+    // Absolute-form https:// targets must arrive as CONNECT tunnels;
+    // forwarding one as cleartext would speak plain HTTP to a TLS
+    // port. Reject instead of guessing.
+    if scheme.eq_ignore_ascii_case("https") {
+        return client.write_all(BAD_REQUEST);
+    }
     let headers = header_block(head);
-    // HTTP requests carry a Referer: attribute the request to its page
-    // so per-site Shields-down and engine third-party/domain rules use
-    // the real source. CONNECT tunnels have no such signal (SPEC v1.5).
+    // HTTP requests usually carry a Referer: attribute the request to
+    // its page so per-site Shields-down and engine
+    // third-party/domain rules use the real source. Referer is not
+    // guaranteed (Referrer-Policy can strip it); without one the
+    // decision falls back to empty-source semantics. CONNECT tunnels
+    // have no such signal at all (SPEC v1.5).
     let referer = header_value(headers, "referer");
     let resource_type = infer_type(header_value(headers, "accept").as_deref());
     match governed(shared, engine, target, referer.as_deref(), resource_type) {
-        Ok(true) => {
-            note_blocked(shared);
+        Ok(Some(source)) => {
+            let origin_host = referer
+                .as_deref()
+                .map(crate::favicon::keyed_host)
+                .unwrap_or_default();
+            record_block(
+                shared,
+                None,
+                &origin_host,
+                &crate::favicon::keyed_host(target),
+                resource_type,
+                source.label(),
+                "proxy-http",
+                "network",
+            );
             return client.write_all(FORBIDDEN);
         }
         Err(()) => return client.write_all(BAD_REQUEST),
-        Ok(false) => {}
+        Ok(None) => {}
     }
     let Some(address) = connect_address(authority, scheme) else {
         return client.write_all(BAD_REQUEST);
     };
-    let Ok(mut server) = TcpStream::connect(address) else {
+    let Ok(mut server) = dial(&address) else {
         return client.write_all(BAD_GATEWAY);
     };
     let mut request = Vec::new();
@@ -405,6 +527,22 @@ fn connect_address(authority: &str, scheme: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
+/// Resolve `host:port` and connect with a bounded timeout (first
+/// resolved address that connects wins). Replaces unbounded
+/// `TcpStream::connect`, where an unresponsive peer could pin a
+/// worker thread indefinitely.
+fn dial(address: &str) -> io::Result<TcpStream> {
+    let mut last_err: Option<io::Error> = None;
+    for addr in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(20)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved address")))
+}
+
 fn copy_exact(from: &mut TcpStream, to: &mut TcpStream, mut remaining: usize) -> io::Result<()> {
     let mut buffer = [0u8; 8192];
     while remaining > 0 {
@@ -611,6 +749,74 @@ mod tests {
         let state = shared.lock().unwrap();
         assert_eq!(state.total, 1);
         assert_eq!(state.session, 1);
+    }
+
+    #[test]
+    fn blocked_http_records_event_with_referer_origin() {
+        let shared = shared_on();
+        let proxy = start(
+            lists("||blocked.example^\n"),
+            std::sync::Arc::clone(&shared),
+        )
+        .unwrap();
+        let mut client = connect(&proxy);
+        client
+            .write_all(b"GET http://blocked.example/x HTTP/1.1\r\nHost: blocked.example\r\nReferer: https://news.site/story\r\nAccept: image/png\r\n\r\n")
+            .unwrap();
+        let response = read_all(&mut client);
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        let events = super::events_snapshot(&shared);
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev.page_origin, "news.site");
+        assert_eq!(ev.dest_host, "blocked.example");
+        assert_eq!(ev.resource_type, "image");
+        assert_eq!(ev.source, "Filter rule");
+        assert_eq!(ev.via, "proxy-http");
+        assert_eq!(ev.category, "network");
+        assert_eq!(ev.tab_id, None);
+    }
+
+    #[test]
+    fn blocked_connect_records_unattributed_event() {
+        let shared = shared_on();
+        let proxy = start(
+            lists("||blocked.example^\n"),
+            std::sync::Arc::clone(&shared),
+        )
+        .unwrap();
+        let mut client = connect(&proxy);
+        client
+            .write_all(b"CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\n\r\n")
+            .unwrap();
+        let response = read_all(&mut client);
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        let events = super::events_snapshot(&shared);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].page_origin, "");
+        // Bundled 16-domain list also covers this host shape.
+        assert_eq!(events[0].via, "proxy-connect");
+        assert_eq!(events[0].dest_host, "blocked.example");
+    }
+
+    #[test]
+    fn youtube_category_event_does_not_increment_network_total() {
+        let shared = shared_on();
+        super::record_block(
+            &shared,
+            Some(7),
+            "youtube.com",
+            "youtube.com",
+            "youtube-player",
+            "YouTube ad strip",
+            "page-script",
+            "youtube",
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert_eq!(state.session, 0);
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0].tab_id, Some(7));
     }
 
     #[test]
