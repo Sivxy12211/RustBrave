@@ -14,6 +14,10 @@ serde_json = "1.0.157"
 # certificate verification is ever disabled.
 ureq = { version = "3", features = ["rustls"] }
 tao = "0.38.0"
+# WebView2 native request interception (WebResourceRequested). Versions
+# match wry 0.58.2's transitive pins so a single copy of each is linked.
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com"] }
 wry = "0.58.2"
 
 [[bin]]

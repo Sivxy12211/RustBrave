@@ -174,6 +174,12 @@ struct Tab {
     /// proxy events (which know the page origin but not the tab)
     /// to the current page.
     nav_ts: u64,
+    /// Live URL cell shared with this tab's WebView2 request filter
+    /// (the initiating origin for its requests). `None` on
+    /// non-Windows builds where native interception is unavailable.
+    url_cell: Option<Arc<Mutex<String>>>,
+    /// WebResourceRequested registration token (removed on close).
+    wv_token: Option<i64>,
 }
 
 impl Tab {
@@ -439,6 +445,21 @@ impl App {
         let chrome = chrome_builder.build_as_child(&window).map_err(|e| {
             format!("could not create browser view (is the WebView2 Runtime installed?): {e}")
         })?;
+        // Profile-wide native interception for service/shared-worker
+        // requests (raised on one webview per profile): this chrome
+        // registration handles only non-document source kinds; the
+        // per-tab handlers own document-sourced requests.
+        #[cfg(windows)]
+        {
+            crate::webview2_filter::register(
+                &chrome,
+                self.adblock_engine.clone(),
+                self.shared_block.clone(),
+                None,
+                None,
+                true,
+            );
+        }
         self.window = Some(window);
         self.chrome = Some(chrome);
         Ok(())
@@ -840,7 +861,7 @@ impl App {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        let view = match build_tab(
+        let (view, url_cell, wv_token) = match build_tab(
             window,
             &self.proxy,
             self.shared_downloads.clone(),
@@ -854,7 +875,7 @@ impl App {
                 incognito,
             },
         ) {
-            Ok(view) => view,
+            Ok(parts) => parts,
             Err(e) => {
                 eprintln!("rustbrave: {e}");
                 return;
@@ -877,6 +898,8 @@ impl App {
             cosmetic_rules: 0,
             js_errors: 0,
             nav_ts: 0,
+            url_cell: Some(url_cell),
+            wv_token,
         });
         self.active = self.tabs.len() - 1;
         self.apply_visibility();
@@ -903,7 +926,7 @@ impl App {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        let view = match build_tab(
+        let (view, url_cell, wv_token) = match build_tab(
             window,
             &self.proxy,
             self.shared_downloads.clone(),
@@ -917,7 +940,7 @@ impl App {
                 incognito: false,
             },
         ) {
-            Ok(view) => view,
+            Ok(parts) => parts,
             Err(e) => {
                 eprintln!("rustbrave: {e}");
                 return;
@@ -940,6 +963,8 @@ impl App {
             cosmetic_rules: 0,
             js_errors: 0,
             nav_ts: 0,
+            url_cell: Some(url_cell),
+            wv_token,
         });
         self.active = self.tabs.len() - 1;
         self.apply_visibility();
@@ -962,6 +987,12 @@ impl App {
     fn close_tab_at(&mut self, idx: usize) -> bool {
         if idx >= self.tabs.len() {
             return false;
+        }
+        #[cfg(windows)]
+        if let Some(tab) = self.tabs.get(idx)
+            && let (Some(view), Some(token)) = (&tab.view, tab.wv_token)
+        {
+            crate::webview2_filter::unregister(view, token);
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -1102,6 +1133,9 @@ impl App {
         let (title, is_incognito) = match self.tabs.iter_mut().find(|t| t.id == id) {
             Some(tab) => {
                 tab.url = url.to_string();
+                if let Some(cell) = &tab.url_cell {
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = url.to_string();
+                }
                 tab.net_blocked = 0;
                 tab.yt_strips = 0;
                 tab.cosmetic_rules = 0;
@@ -1161,6 +1195,9 @@ impl App {
                 let url_changed = tab.url != url;
                 let title_changed = !title.is_empty() && tab.title != title;
                 tab.url = url.to_string();
+                if url_changed && let Some(cell) = &tab.url_cell {
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = url.to_string();
+                }
                 if title_changed {
                     tab.title = title.clone();
                 }
@@ -2951,6 +2988,9 @@ struct TabSpec {
     incognito: bool,
 }
 
+/// A built tab webview plus its WebView2-filter URL cell and token.
+type BuiltTab = (WebView, Arc<Mutex<String>>, Option<i64>);
+
 fn build_tab(
     window: &Window,
     proxy: &EventLoopProxy<UserEvent>,
@@ -2959,7 +2999,7 @@ fn build_tab(
     proxy_port: Option<u16>,
     shared_block: crate::proxy::SharedBlock,
     spec: TabSpec,
-) -> Result<WebView, String> {
+) -> Result<BuiltTab, String> {
     let TabSpec {
         id,
         bounds,
@@ -3111,9 +3151,43 @@ fn build_tab(
         builder = builder.with_proxy_config(proxy_config(port));
     }
     builder = builder.with_incognito(incognito).with_html(html);
-    builder.build_as_child(window).map_err(|e| {
+    let view = builder.build_as_child(window).map_err(|e| {
         format!("could not create browser view (is the WebView2 Runtime installed?): {e}")
-    })
+    })?;
+    // Native WebView2 interception for this tab (full-URL decisions
+    // before the network stack; see webview2_filter). Registered
+    // after creation but before any load_url navigation. The URL
+    // cell is kept current by on_navigated/on_page.
+    let url_cell = Arc::new(Mutex::new(String::new()));
+    let wv_token = register_tab_filter(&view, &engine, &shared_block, id, &url_cell);
+    Ok((view, url_cell, wv_token))
+}
+
+/// Register the per-tab WebResourceRequested filter (Windows only;
+/// elsewhere the proxy remains the only interception layer).
+#[allow(unused_variables)]
+fn register_tab_filter(
+    view: &WebView,
+    engine: &crate::core::SharedEngine,
+    block: &crate::proxy::SharedBlock,
+    id: u64,
+    url_cell: &Arc<Mutex<String>>,
+) -> Option<i64> {
+    #[cfg(windows)]
+    {
+        crate::webview2_filter::register(
+            view,
+            engine.clone(),
+            block.clone(),
+            Some(id),
+            Some(url_cell.clone()),
+            false,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn newtab_html(store: &Store, theme: &str) -> String {

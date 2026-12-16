@@ -4,6 +4,8 @@ mod gui;
 mod lists;
 mod proxy;
 mod store;
+#[cfg(windows)]
+mod webview2_filter;
 
 use std::process::ExitCode;
 

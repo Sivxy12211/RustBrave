@@ -112,6 +112,11 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn debug_block_logging() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("RUSTBRAVE_DEBUG").is_some())
+}
+
 /// Record one verified filtering event. Network-category events also
 /// increment the lifetime/session totals; other categories (YouTube
 /// page-script strips) are retained for display but never merged
@@ -131,6 +136,12 @@ pub fn record_block(
     if category == "network" {
         state.total += 1;
         state.session += 1;
+    }
+    if debug_block_logging() {
+        // Hosts/types only — never full URLs or page contents.
+        eprintln!(
+            "[rustbrave] block via={via} type={resource_type} dest={dest_host} origin={page_origin} source={source}"
+        );
     }
     let id = state.next_event_id;
     state.next_event_id += 1;
