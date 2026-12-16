@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture & Specifications
+    url: https://github.com/Sivxy12211/RustBrave/blob/main/spec/SPEC.md
+    about: Read our technical specifications and architecture design docs before opening an issue.
+  - name: Changelog & Release Notes
+    url: https://github.com/Sivxy12211/RustBrave/blob/main/CHANGELOG.md
+    about: See detailed release notes and change history.
