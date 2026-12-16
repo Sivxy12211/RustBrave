@@ -96,6 +96,12 @@ enum UserEvent {
         host: String,
         uri: String,
     },
+    /// A page asked for a new window (`window.open`, `target=_blank`).
+    /// The native popup is refused and the URL opens as a managed tab
+    /// instead.
+    OpenInNewTab {
+        url: String,
+    },
 }
 
 /// Which floating panel the popup window is currently showing.
@@ -230,6 +236,9 @@ struct DownloadItem {
 struct App {
     window: Option<Window>,
     chrome: Option<WebView>,
+    /// Owns the stable WebView2 data directory for the whole process.
+    /// Must outlive every webview built from it.
+    web_context: Option<wry::WebContext>,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -301,6 +310,7 @@ pub fn launch() -> u8 {
     let mut app = App {
         window: None,
         chrome: None,
+        web_context: None,
         tabs: Vec::new(),
         active: 0,
         next_id: 1,
@@ -426,15 +436,41 @@ impl App {
         let inner = window.inner_size();
         self.phys_size = (f64::from(inner.width), f64::from(inner.height));
         self.scale = window.scale_factor();
+        // One stable WebView2 profile for the whole process, kept in
+        // the app data tree so updates, reinstalls and even a rebuilt
+        // dev binary reuse the same cookies instead of starting a new
+        // profile next to each new executable. Runs before the first
+        // webview exists, so a legacy EXE-adjacent folder can still be
+        // moved without contention.
+        if let Some((old, new)) = crate::store::migrate_webview_profile() {
+            self.log(&format!(
+                "webview profile migrated: {} -> {}",
+                old.display(),
+                new.display()
+            ));
+        }
+        self.web_context = Some(wry::WebContext::new(Some(crate::store::webview_data_dir())));
+        let chrome_h = self.chrome_h_phys();
+        let (phys_w, _) = self.phys_size;
+        let Some(context) = self.web_context.as_mut() else {
+            return Err("web context unavailable".into());
+        };
         let proxy = self.proxy.clone();
-        let mut chrome_builder = WebViewBuilder::new()
+        let nw_proxy = self.proxy.clone();
+        let mut chrome_builder = WebViewBuilder::new_with_web_context(context)
             .with_html(CHROME_HTML)
-            .with_bounds(rect(0.0, 0.0, self.phys_size.0, self.chrome_h_phys()))
+            .with_bounds(rect(0.0, 0.0, phys_w, chrome_h))
             .with_ipc_handler(move |req| {
                 let _ = proxy.send_event(UserEvent::Ipc {
                     from: Source::Chrome,
                     msg: req.body().clone(),
                 });
+            })
+            .with_new_window_req_handler(move |url, _features| {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    let _ = nw_proxy.send_event(UserEvent::OpenInNewTab { url });
+                }
+                wry::NewWindowResponse::Deny
             });
         // The first WebView2 environment in the process fixes the shared
         // browser process arguments, so the chrome view must carry the same
@@ -865,13 +901,20 @@ impl App {
         let Some(window) = self.window.as_ref() else {
             return;
         };
+        let Some(context) = self.web_context.as_mut() else {
+            return;
+        };
+        let build = TabBuildCtx {
+            proxy: self.proxy.clone(),
+            downloads: self.shared_downloads.clone(),
+            engine: self.adblock_engine.clone(),
+            proxy_port: self.proxy_port,
+            block: self.shared_block.clone(),
+        };
         let (view, url_cell, wv_token) = match build_tab(
+            context,
             window,
-            &self.proxy,
-            self.shared_downloads.clone(),
-            self.adblock_engine.clone(),
-            self.proxy_port,
-            self.shared_block.clone(),
+            &build,
             TabSpec {
                 id,
                 bounds,
@@ -930,13 +973,20 @@ impl App {
         let Some(window) = self.window.as_ref() else {
             return;
         };
+        let Some(context) = self.web_context.as_mut() else {
+            return;
+        };
+        let build = TabBuildCtx {
+            proxy: self.proxy.clone(),
+            downloads: self.shared_downloads.clone(),
+            engine: self.adblock_engine.clone(),
+            proxy_port: self.proxy_port,
+            block: self.shared_block.clone(),
+        };
         let (view, url_cell, wv_token) = match build_tab(
+            context,
             window,
-            &self.proxy,
-            self.shared_downloads.clone(),
-            self.adblock_engine.clone(),
-            self.proxy_port,
-            self.shared_block.clone(),
+            &build,
             TabSpec {
                 id,
                 bounds,
@@ -1080,6 +1130,9 @@ impl App {
             UserEvent::FaviconStored { host, .. } => {
                 self.log(&format!("favicon stored host={host}"));
             }
+            UserEvent::OpenInNewTab { url } => {
+                self.log(&format!("new window request url={url}"));
+            }
         }
         match event {
             UserEvent::Navigated { tab, url } => {
@@ -1124,6 +1177,17 @@ impl App {
             UserEvent::FaviconStored { host, uri } => {
                 self.favicons.insert(host, uri);
                 self.refresh_chrome();
+                false
+            }
+            UserEvent::OpenInNewTab { url } => {
+                // Only real web URLs become tabs: `about:blank` popups
+                // and script/javascript schemes have no safe managed
+                // equivalent, and silently opening them would be worse
+                // than denying the popup.
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    self.new_tab(false);
+                    self.navigate_active(url);
+                }
                 false
             }
         }
@@ -2296,6 +2360,12 @@ impl App {
                     if ev.category != "network" || ev.ts < tab.nav_ts {
                         continue;
                     }
+                    // Profile-scoped events (worker requests, fallback
+                    // CONNECT blocks) have no honest page attribution
+                    // and must never inflate "this page".
+                    if ev.scope == crate::proxy::BlockScope::Profile {
+                        continue;
+                    }
                     let mine = ev.tab_id == Some(tab.id)
                         || (!ev.page_origin.is_empty() && ev.page_origin == host);
                     if !mine {
@@ -2995,13 +3065,20 @@ struct TabSpec {
 /// A built tab webview plus its WebView2-filter URL cell and token.
 type BuiltTab = (WebView, Arc<Mutex<String>>, Option<i64>);
 
-fn build_tab(
-    window: &Window,
-    proxy: &EventLoopProxy<UserEvent>,
-    shared: SharedDownloads,
+/// Per-process services a tab webview needs at creation time; bundled
+/// so the builder signature stays readable as tabs gain features.
+struct TabBuildCtx {
+    proxy: EventLoopProxy<UserEvent>,
+    downloads: SharedDownloads,
     engine: crate::core::SharedEngine,
     proxy_port: Option<u16>,
-    shared_block: crate::proxy::SharedBlock,
+    block: crate::proxy::SharedBlock,
+}
+
+fn build_tab(
+    context: &mut wry::WebContext,
+    window: &Window,
+    ctx: &TabBuildCtx,
     spec: TabSpec,
 ) -> Result<BuiltTab, String> {
     let TabSpec {
@@ -3010,14 +3087,29 @@ fn build_tab(
         html,
         incognito,
     } = spec;
+    let proxy = &ctx.proxy;
+    let shared = ctx.downloads.clone();
+    let engine = ctx.engine.clone();
+    let proxy_port = ctx.proxy_port;
+    let shared_block = ctx.block.clone();
     let nav_proxy = proxy.clone();
     let nav_engine = engine.clone();
     let nav_block = shared_block.clone();
     let ipc_proxy = proxy.clone();
     let load_proxy = proxy.clone();
-    let mut builder = WebViewBuilder::new()
+    let nw_proxy = proxy.clone();
+    let mut builder = WebViewBuilder::new_with_web_context(context)
         .with_bounds(rect(bounds.0, bounds.1, bounds.2, bounds.3))
         .with_initialization_script(PAGE_SCRIPT)
+        .with_new_window_req_handler(move |url, _features| {
+            // Managed tab instead of an OS window: no uncontrolled
+            // chrome, and the URL passes the same navigation checks as
+            // any other tab load. Non-web schemes are denied.
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let _ = nw_proxy.send_event(UserEvent::OpenInNewTab { url });
+            }
+            wry::NewWindowResponse::Deny
+        })
         .with_on_page_load_handler(move |event, _url| {
             let started = matches!(event, PageLoadEvent::Started);
             let _ = load_proxy.send_event(UserEvent::PageLoad { tab: id, started });
@@ -3038,6 +3130,7 @@ fn build_tab(
                 crate::proxy::record_block(
                     &nav_block,
                     Some(id),
+                    crate::proxy::BlockScope::Tab,
                     &favicon::keyed_host(&url),
                     &favicon::keyed_host(&url),
                     "document",

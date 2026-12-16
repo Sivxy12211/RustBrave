@@ -17,9 +17,10 @@
 //!
 //! A blocked request gets a synthesized empty 403 response here and
 //! never reaches the proxy, so each blocked request is recorded
-//! exactly once (by whichever layer blocks it). Allowed requests
-//! proceed to the proxy, which re-decides with its HTTP/CONNECT
-//! inputs as before.
+//! exactly once (by whichever layer blocks it). Once the profile-wide
+//! handler is installed, `proxy::set_native_active` turns the proxy
+//! into a pure transport: it must not re-decide a host-only CONNECT
+//! against full-URL path rules the native layer already applied.
 //!
 //! Safety: COM calls are the `unsafe` sys bindings from
 //! webview2-com. They are confined to registration, event reading,
@@ -36,7 +37,7 @@ use windows::core::{HSTRING, Interface, PWSTR};
 use wry::{WebView, WebViewExtWindows};
 
 use crate::core;
-use crate::proxy::{SharedBlock, record_block};
+use crate::proxy::{BlockScope, SharedBlock, record_block, set_native_active};
 
 /// Register the filtering handler on a webview. Returns the event
 /// registration token for later removal (tab close), or `None` when
@@ -74,6 +75,7 @@ pub fn register(
             }
         }
     }
+    let native_flag = Arc::clone(&block);
     let handler = WebResourceRequestedEventHandler::create(Box::new(
         move |_, args| -> windows::core::Result<()> {
             let Some(args) = args else {
@@ -94,7 +96,18 @@ pub fn register(
     // SAFETY: registering the handler; WebView2 AddRefs it for the
     // registration's lifetime, and `token` receives the removal token.
     let registered = unsafe { webview.add_WebResourceRequested(&handler, &mut token) };
-    registered.ok().map(|()| token)
+    match registered {
+        Ok(()) => {
+            if all_kinds {
+                // The profile-wide handler sees every subresource and
+                // worker request with the full URL, so the proxy must
+                // stop making host-only decisions from here on.
+                set_native_active(&native_flag);
+            }
+            Some(token)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Remove a previously registered handler (tab close). Best-effort.
@@ -208,9 +221,19 @@ fn handle(
                 .as_deref()
                 .map(crate::favicon::keyed_host)
                 .unwrap_or_default();
+            // Per-tab handlers know the tab; the profile-wide handler
+            // deliberately does not, so its events stay Profile-scoped
+            // and are never charged to whichever tab happens to be
+            // active.
+            let scope = if tab_id.is_some() {
+                BlockScope::Tab
+            } else {
+                BlockScope::Profile
+            };
             record_block(
                 block,
                 tab_id,
+                scope,
                 &origin_host,
                 &crate::favicon::keyed_host(&uri),
                 resource_type,

@@ -216,6 +216,46 @@ pub fn data_dir() -> PathBuf {
     std::env::temp_dir().join("rustbrave")
 }
 
+/// The one WebView2 user data folder for this data dir. Keeping it in
+/// the app data tree means reinstall/update/rebuild cannot change the
+/// profile and uninstall does not delete cookies by accident.
+pub fn webview_data_dir() -> PathBuf {
+    data_dir().join("webview2")
+}
+
+/// Version 1 stored the WebView2 profile next to the executable
+/// (`<exe>.WebView2`, WebView2's default). Move that folder into the
+/// stable data dir once. Move only — never delete: if the rename fails
+/// (another instance holds it, or it is on another volume) the old
+/// folder is left untouched and the next launch retries.
+///
+/// Sandboxed runs (`RUSTBRAVE_DATA_DIR`) never migrate: pointing a test
+/// at a temp dir must not relocate the user's real profile.
+pub fn migrate_webview_profile() -> Option<(PathBuf, PathBuf)> {
+    if std::env::var_os("RUSTBRAVE_DATA_DIR").is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    let target = webview_data_dir();
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_string_lossy().into_owned();
+    let old = exe.parent()?.join(format!("{name}.WebView2"));
+    move_profile(&old, &target).then_some((old, target))
+}
+
+/// Move `old` to `target` only when the target does not exist yet.
+/// Returns true on a successful move; any failure leaves `old` alone.
+pub fn move_profile(old: &Path, target: &Path) -> bool {
+    if target.exists() || !old.is_dir() || old == target {
+        return false;
+    }
+    if let Some(parent) = target.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::rename(old, target).is_ok()
+}
+
 fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     std::fs::read_to_string(path).map_or_else(
         |_| T::default(),
@@ -396,5 +436,60 @@ mod tests {
         assert_eq!(store.history.len(), 5000);
         assert_eq!(store.history.last().unwrap().url, "https://last.example/");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_moves_into_the_data_dir_once() {
+        let dir = test_dir("profile-move");
+        let old = dir.join("rustbrave.exe.WebView2");
+        let target = dir.join("webview2");
+        std::fs::create_dir_all(old.join("EBWebView")).unwrap();
+        std::fs::write(old.join("EBWebView").join("Cookies"), b"cookie").unwrap();
+        assert!(super::move_profile(&old, &target));
+        assert!(!old.exists());
+        assert_eq!(
+            std::fs::read(target.join("EBWebView").join("Cookies")).unwrap(),
+            b"cookie"
+        );
+        // Second run: target exists, nothing moves and nothing is lost.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("stale"), b"x").unwrap();
+        assert!(!super::move_profile(&old, &target));
+        assert!(old.join("stale").exists());
+        assert_eq!(
+            std::fs::read(target.join("EBWebView").join("Cookies")).unwrap(),
+            b"cookie"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_move_never_deletes_on_failure() {
+        let dir = test_dir("profile-no-target-parent");
+        let old = dir.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("keep"), b"x").unwrap();
+        // A target whose parent is a file cannot be created; the old
+        // folder must survive untouched.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let target = blocker.join("webview2");
+        assert!(!super::move_profile(&old, &target));
+        assert!(old.join("keep").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webview_data_dir_sits_under_the_data_dir() {
+        // RUSTBRAVE_DATA_DIR is process-global; only assert the shape
+        // when the test runner has it set (live sandbox runs do).
+        if let Some(dir) = std::env::var_os("RUSTBRAVE_DATA_DIR")
+            && !dir.is_empty()
+        {
+            assert_eq!(
+                super::webview_data_dir(),
+                PathBuf::from(dir).join("webview2")
+            );
+        }
     }
 }

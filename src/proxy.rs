@@ -1,9 +1,17 @@
 //! Local HTTP/CONNECT filtering proxy for subresource blocking.
 //!
-//! WebView2 is pointed here with `ProxyConfig::Http`; every request is
-//! matched against the bundled blocklist and the loaded filter lists.
-//! Blocked requests get an empty `403 Forbidden`. Everything else is
-//! forwarded or tunneled with std only.
+//! WebView2 is pointed here with `ProxyConfig::Http`. When native
+//! `WebResourceRequested` interception is active (the normal case on
+//! Windows), the native layer decides with the full URL, resource type
+//! and tab origin; the proxy then only forwards and tunnels. This is
+//! deliberate: a host-only CONNECT decision cannot see a path
+//! exception that the native layer already allowed, so double-deciding
+//! made the browser contradict itself.
+//!
+//! When native interception is unavailable, the proxy is the fallback:
+//! it matches plain HTTP on the absolute URL and HTTPS on the CONNECT
+//! host, and answers blocked requests with an empty `403 Forbidden`.
+//! Everything else is forwarded or tunneled with std only.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -27,16 +35,44 @@ const BAD_GATEWAY: &[u8] =
 /// `adPlacements` field actually deleted by the page script). Every
 /// number the Shields UI shows is derived from these events plus the
 /// counters below — nothing is inferred from page-visible failures.
+/// How far a verified block can honestly be attributed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockScope {
+    /// The initiating tab is known (per-tab WebView2 interception,
+    /// navigation refusal, page-script strip).
+    Tab,
+    /// The page origin is known but not the tab (HTTP proxy requests
+    /// attributed by Referer).
+    Page,
+    /// No tab and no page: profile-wide worker requests, or a CONNECT
+    /// tunnel from the fallback proxy. These count toward the lifetime
+    /// total only and must never be charged to the active page.
+    Profile,
+}
+
+impl BlockScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            BlockScope::Tab => "tab",
+            BlockScope::Page => "page",
+            BlockScope::Profile => "profile",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEvent {
     pub id: u64,
     /// Unix seconds when the decision was enforced.
     pub ts: u64,
-    /// Tab that initiated the request, when known. Proxy CONNECT
-    /// tunnels carry no origin, so their events have `None` here and
-    /// an empty `page_origin` — they count toward the lifetime total
-    /// but are not attributed to any page.
+    /// Tab that initiated the request, when known. Only `Tab` scope
+    /// carries an id; proxy CONNECT tunnels and profile-wide worker
+    /// events have `None` here.
     pub tab_id: Option<u64>,
+    /// Explicit attribution scope. Derived counts and the Shields
+    /// panel must respect this: `Profile` events are never shown as
+    /// "this page".
+    pub scope: BlockScope,
     /// Keyed host of the initiating page, or "" when unattributable.
     pub page_origin: String,
     /// Keyed host of the blocked destination.
@@ -66,6 +102,10 @@ pub struct BlockState {
     pub total: u64,
     /// Verified network blocks since this process started.
     pub session: u64,
+    /// True once the profile-wide WebView2 interception handler is
+    /// installed. The proxy then forwards instead of re-deciding, so a
+    /// host-only CONNECT rule can never override a full-URL exception.
+    pub native_interception: bool,
     /// Recent verified events, oldest first.
     pub events: VecDeque<BlockEvent>,
     pub next_event_id: u64,
@@ -79,6 +119,7 @@ pub fn new_shared(enabled: bool, shields_off: Vec<String>, total: u64) -> Shared
         shields_off,
         total,
         session: 0,
+        native_interception: false,
         events: VecDeque::new(),
         next_event_id: 1,
     }))
@@ -88,6 +129,18 @@ fn lock_state(shared: &SharedBlock) -> std::sync::MutexGuard<'_, BlockState> {
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Called by the WebView2 module after the profile-wide handler is
+/// registered. From then on the proxy must not decide again: the native
+/// layer sees the full URL and per-tab origin, and a second host-only
+/// decision can only contradict it.
+pub fn set_native_active(shared: &SharedBlock) {
+    lock_state(shared).native_interception = true;
+}
+
+fn native_active(shared: &SharedBlock) -> bool {
+    lock_state(shared).native_interception
 }
 
 /// Snapshot the switches, then run the shields-governed decision.
@@ -125,6 +178,7 @@ fn debug_block_logging() -> bool {
 pub fn record_block(
     shared: &SharedBlock,
     tab_id: Option<u64>,
+    scope: BlockScope,
     page_origin: &str,
     dest_host: &str,
     resource_type: &str,
@@ -132,6 +186,14 @@ pub fn record_block(
     via: &'static str,
     category: &'static str,
 ) {
+    debug_assert!(
+        match scope {
+            BlockScope::Tab => tab_id.is_some(),
+            BlockScope::Page => !page_origin.is_empty(),
+            BlockScope::Profile => tab_id.is_none() && page_origin.is_empty(),
+        },
+        "block scope {scope:?} does not match its attribution (tab={tab_id:?}, origin={page_origin:?})"
+    );
     let mut state = lock_state(shared);
     if category == "network" {
         state.total += 1;
@@ -140,7 +202,8 @@ pub fn record_block(
     if debug_block_logging() {
         // Hosts/types only — never full URLs or page contents.
         eprintln!(
-            "[rustbrave] block via={via} type={resource_type} dest={dest_host} origin={page_origin} source={source}"
+            "[rustbrave] block via={via} scope={} type={resource_type} dest={dest_host} origin={page_origin} source={source}",
+            scope.label()
         );
     }
     let id = state.next_event_id;
@@ -149,6 +212,7 @@ pub fn record_block(
         id,
         ts: now_secs(),
         tab_id,
+        scope,
         page_origin: page_origin.to_string(),
         dest_host: dest_host.to_string(),
         resource_type: resource_type.to_string(),
@@ -227,26 +291,32 @@ fn connect_tunnel(
     shared: &SharedBlock,
 ) -> io::Result<()> {
     let url = format!("https://{target}/");
-    // No Referer exists inside a CONNECT tunnel: empty source (the
-    // engine treats it as third-party, matching real subresources).
-    // The event therefore has no page attribution — counted in the
-    // lifetime total, unattributed to any tab (see BlockEvent docs).
-    match governed(shared, engine, &url, None, "other") {
-        Ok(Some(source)) => {
-            record_block(
-                shared,
-                None,
-                "",
-                &crate::favicon::keyed_host(&url),
-                "other",
-                source.label(),
-                "proxy-connect",
-                "network",
-            );
-            return client.write_all(FORBIDDEN);
+    // Native interception (when installed) already decided with the
+    // full URL and per-tab origin. Re-deciding here on the host alone
+    // would defeat a path exception the native layer allowed, so the
+    // proxy only tunnels in that mode. Fallback mode keeps the
+    // host-level decision and records an unattributed Profile event.
+    if !native_active(shared) {
+        // No Referer exists inside a CONNECT tunnel: empty source (the
+        // engine treats it as third-party, matching real subresources).
+        match governed(shared, engine, &url, None, "other") {
+            Ok(Some(source)) => {
+                record_block(
+                    shared,
+                    None,
+                    BlockScope::Profile,
+                    "",
+                    &crate::favicon::keyed_host(&url),
+                    "other",
+                    source.label(),
+                    "proxy-connect",
+                    "network",
+                );
+                return client.write_all(FORBIDDEN);
+            }
+            Err(()) => return client.write_all(BAD_REQUEST),
+            Ok(None) => {}
         }
-        Err(()) => return client.write_all(BAD_REQUEST),
-        Ok(None) => {}
     }
     let Ok(mut server) = dial(target) else {
         return client.write_all(BAD_GATEWAY);
@@ -287,26 +357,38 @@ fn forward_http(
     // have no such signal at all (SPEC v1.5).
     let referer = header_value(headers, "referer");
     let resource_type = infer_type(header_value(headers, "accept").as_deref());
-    match governed(shared, engine, target, referer.as_deref(), resource_type) {
-        Ok(Some(source)) => {
-            let origin_host = referer
-                .as_deref()
-                .map(crate::favicon::keyed_host)
-                .unwrap_or_default();
-            record_block(
-                shared,
-                None,
-                &origin_host,
-                &crate::favicon::keyed_host(target),
-                resource_type,
-                source.label(),
-                "proxy-http",
-                "network",
-            );
-            return client.write_all(FORBIDDEN);
+    // Same single-decision rule as CONNECT: when native interception
+    // is installed it already saw this exact URL, the real resource
+    // type and the initiating tab, so a second proxy decision could
+    // only disagree (for example on a Referer-derived origin).
+    if !native_active(shared) {
+        match governed(shared, engine, target, referer.as_deref(), resource_type) {
+            Ok(Some(source)) => {
+                let origin_host = referer
+                    .as_deref()
+                    .map(crate::favicon::keyed_host)
+                    .unwrap_or_default();
+                let scope = if origin_host.is_empty() {
+                    BlockScope::Profile
+                } else {
+                    BlockScope::Page
+                };
+                record_block(
+                    shared,
+                    None,
+                    scope,
+                    &origin_host,
+                    &crate::favicon::keyed_host(target),
+                    resource_type,
+                    source.label(),
+                    "proxy-http",
+                    "network",
+                );
+                return client.write_all(FORBIDDEN);
+            }
+            Err(()) => return client.write_all(BAD_REQUEST),
+            Ok(None) => {}
         }
-        Err(()) => return client.write_all(BAD_REQUEST),
-        Ok(None) => {}
     }
     let Some(address) = connect_address(authority, scheme) else {
         return client.write_all(BAD_REQUEST);
@@ -786,6 +868,7 @@ mod tests {
         assert_eq!(ev.via, "proxy-http");
         assert_eq!(ev.category, "network");
         assert_eq!(ev.tab_id, None);
+        assert_eq!(ev.scope, super::BlockScope::Page);
     }
 
     #[test]
@@ -805,6 +888,7 @@ mod tests {
         let events = super::events_snapshot(&shared);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].page_origin, "");
+        assert_eq!(events[0].scope, super::BlockScope::Profile);
         // Bundled 16-domain list also covers this host shape.
         assert_eq!(events[0].via, "proxy-connect");
         assert_eq!(events[0].dest_host, "blocked.example");
@@ -816,6 +900,7 @@ mod tests {
         super::record_block(
             &shared,
             Some(7),
+            super::BlockScope::Tab,
             "youtube.com",
             "youtube.com",
             "youtube-player",
@@ -894,5 +979,62 @@ mod tests {
         let response = read_all(&mut client);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn native_interception_flag_defaults_off_and_toggles() {
+        let shared = shared_on();
+        assert!(!shared.lock().unwrap().native_interception);
+        super::set_native_active(&shared);
+        assert!(shared.lock().unwrap().native_interception);
+    }
+
+    #[test]
+    fn native_interception_stops_connect_decisions() {
+        // The list would block this host in fallback mode. With native
+        // interception installed the proxy must only tunnel: the native
+        // layer owns the decision (and may have allowed a path rule the
+        // host-only CONNECT view cannot see).
+        let (port, echo) = echo_server();
+        let shared = shared_on();
+        super::set_native_active(&shared);
+        let proxy = start(lists("||127.0.0.1^\n"), std::sync::Arc::clone(&shared)).unwrap();
+        let mut client = connect(&proxy);
+        let request =
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        client.write_all(request.as_bytes()).unwrap();
+        let response = read_head(&mut client);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(shared.lock().unwrap().session, 0);
+        client.write_all(b"ping").unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"ping");
+        drop(client);
+        echo.join().unwrap();
+    }
+
+    #[test]
+    fn native_interception_stops_http_decisions() {
+        let (port, server) = http_server(b"ok");
+        let shared = shared_on();
+        super::set_native_active(&shared);
+        let proxy = start(lists("||127.0.0.1^\n"), std::sync::Arc::clone(&shared)).unwrap();
+        let mut client = connect(&proxy);
+        let request =
+            format!("GET http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        client.write_all(request.as_bytes()).unwrap();
+        let response = read_all(&mut client);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
+        assert_eq!(shared.lock().unwrap().session, 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn block_scope_labels_are_stable() {
+        assert_eq!(super::BlockScope::Tab.label(), "tab");
+        assert_eq!(super::BlockScope::Page.label(), "page");
+        assert_eq!(super::BlockScope::Profile.label(), "profile");
     }
 }
