@@ -90,6 +90,12 @@ enum UserEvent {
     FilterListsUpdated {
         results: Vec<(String, String, bool)>,
     },
+    /// Browser-side favicon fetch stored an icon for `host`;
+    /// `uri` is its data URL for the in-memory tab-strip map.
+    FaviconStored {
+        host: String,
+        uri: String,
+    },
 }
 
 /// Which floating panel the popup window is currently showing.
@@ -239,6 +245,9 @@ struct App {
     suggest_remote: bool,
     theme: &'static str,
     favicons: HashMap<String, String>,
+    /// Last browser-side favicon fetch attempt per keyed host
+    /// (unix secs); failed hosts are not refetched within the hour.
+    fav_attempts: HashMap<String, u64>,
     downloads: Vec<DownloadItem>,
     next_dl_id: u64,
     shared_downloads: SharedDownloads,
@@ -307,6 +316,7 @@ pub fn launch() -> u8 {
         suggest_remote: settings.suggest_remote,
         theme,
         favicons: favicon::load_cache_map().into_iter().collect(),
+        fav_attempts: HashMap::new(),
         downloads: Vec::new(),
         next_dl_id: 1,
         shared_downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -334,6 +344,13 @@ pub fn launch() -> u8 {
     if app.tabs.is_empty() {
         eprintln!("rustbrave: could not create the first tab (is the WebView2 Runtime installed?)");
         return 1;
+    }
+    // Optional startup URL (smoke tests / deep-linking): resolved
+    // through the normal address-bar rules.
+    if let Ok(start) = std::env::var("RUSTBRAVE_START_URL")
+        && !start.trim().is_empty()
+    {
+        app.navigate_active(start);
     }
     // Background filter-list maintenance: install/refresh the
     // catalogued lists when due (missing full lists replace the
@@ -1025,6 +1042,9 @@ impl App {
             UserEvent::FilterListsUpdated { results } => {
                 self.log(&format!("filter lists updated n={}", results.len()));
             }
+            UserEvent::FaviconStored { host, .. } => {
+                self.log(&format!("favicon stored host={host}"));
+            }
         }
         match event {
             UserEvent::Navigated { tab, url } => {
@@ -1064,6 +1084,11 @@ impl App {
                 self.repush_all_page_blocking();
                 self.refresh_chrome();
                 self.update_settings_pages();
+                false
+            }
+            UserEvent::FaviconStored { host, uri } => {
+                self.favicons.insert(host, uri);
+                self.refresh_chrome();
                 false
             }
         }
@@ -1454,6 +1479,12 @@ impl App {
             "fav" => {
                 if let Source::Tab(id) = from {
                     self.on_favicon(id, rest);
+                }
+                false
+            }
+            "favcandidates" => {
+                if let Source::Tab(id) = from {
+                    self.on_favicon_candidates(id, rest);
                 }
                 false
             }
@@ -2410,6 +2441,8 @@ impl App {
 
     /// A data URL from a page: decode, cache (never in incognito) and
     /// remember it for the tab strip.
+    /// A data-URL icon arrived from the page. Keyed under the tab's
+    /// current host at arrival time.
     fn on_favicon(&mut self, id: u64, data_url: &str) {
         let Some(tab) = self.tab(id) else {
             return;
@@ -2434,10 +2467,64 @@ impl App {
             ));
         }
         self.favicons.insert(host, data_url.to_string());
-        let is_active = self.active_tab().is_some_and(|t| t.id == id);
-        if is_active {
-            self.refresh_chrome();
+        self.refresh_chrome();
+    }
+
+    /// The page suggested icon candidate URLs (link rel icons +
+    /// /favicon.ico). The browser fetches them itself on a
+    /// background thread — page `fetch()` is subject to CORS and
+    /// `connect-src` CSP, which is exactly how cross-origin icons
+    /// (e.g. Google Classroom's) used to be lost forever. Skipped
+    /// when the host is already cached, and rate-limited after a
+    /// failed attempt so icon-less sites are not refetched on
+    /// every visit.
+    fn on_favicon_candidates(&mut self, id: u64, payload: &str) {
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        if tab.is_newtab || tab.is_settings || tab.is_incognito || tab.url.is_empty() {
+            return;
         }
+        let host = favicon::keyed_host(&tab.url);
+        if host.is_empty() || favicon::cached_file(&host).is_some() {
+            return;
+        }
+        let now = unix_secs();
+        if let Some(last) = self.fav_attempts.get(&host)
+            && now.saturating_sub(*last) < 3600
+        {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return;
+        };
+        let Some(arr) = value.as_array() else {
+            return;
+        };
+        let urls: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|u| favicon::valid_icon_url(u))
+            .take(4)
+            .map(str::to_string)
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        self.fav_attempts.insert(host.clone(), now);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Some((ext, bytes)) = favicon::fetch_icon_candidates(&urls) else {
+                return;
+            };
+            favicon::store_bytes(&host, &ext, &bytes);
+            let uri = format!(
+                "data:{};base64,{}",
+                favicon::ext_mime(&ext),
+                favicon::base64_encode(&bytes)
+            );
+            let _ = proxy.send_event(UserEvent::FaviconStored { host, uri });
+        });
     }
 
     /// Data URI for a tab's favicon: in-memory map, else the disk
@@ -3187,12 +3274,13 @@ var rbEmpty=0,rbFavDone='',rbThemeName='light',rbYtCount=0,rbJsErr=0,rbJsErrLast
 function rbYtStrip(){try{rbYtCount++;window.ipc.postMessage('ytstrip\t'+rbYtCount);}catch(e){}}
 window.rbSetTheme=function(n){rbThemeName=n;var ov=document.getElementById('rb-error');if(ov){ov.style.background=(n==='dark')?'#171410':'#fffdf8';ov.style.color=(n==='dark')?'#f2ead9':'#201a15';}};
 function rbFavExtract(){try{
-if(!(location.href.indexOf('http')===0)||window.__rbNoFav)return;
-var l=document.querySelector('link[rel~="icon"]');var u=l&&l.href||location.origin+'/favicon.ico';
-if(!u||u.indexOf('data:')===0||u.indexOf('javascript:')===0){window.__rbNoFav=true;return;}
-fetch(u).then(function(r){if(!r.ok)throw 0;return r.blob();}).then(function(b){
-if(b.size>500000){window.__rbNoFav=true;return;}
-var f=new FileReader();f.onload=function(){try{if(f.result&&f.result.length<700000)window.ipc.postMessage('fav\t'+f.result);}catch(e){}};f.readAsDataURL(b);}).catch(function(){});
+if(!(location.href.indexOf('http')===0))return;
+var links=document.querySelectorAll('link[rel~="icon"],link[rel="apple-touch-icon"],link[rel="apple-touch-icon-precomposed"]');
+for(var i=0;i<links.length;i++){var h=links[i].href||'';if(h.indexOf('data:image/')===0&&h.length<700000){window.ipc.postMessage('fav\t'+h);return;}}
+var urls=[];
+for(var j=0;j<links.length;j++){var u=links[j].href||'';if(u&&u.indexOf('http')===0&&urls.indexOf(u)<0)urls.push(u);}
+var def=location.origin+'/favicon.ico';if(urls.indexOf(def)<0)urls.push(def);
+window.ipc.postMessage('favcandidates\t'+JSON.stringify(urls.slice(0,4)));
 }catch(e){}}
 setInterval(function(){try{
 var loc=location.href||'';var ttl=document.title||'';var pk=loc+'\n'+ttl;
@@ -3284,7 +3372,7 @@ const SETTINGS_CSS: &str = r###"<style>:root{--s-bg:#f6f2ea;--s-fg:#201a15;--s-d
 const SETTINGS_BODY: &str = r###"<h1>Settings</h1><p class="lead">RustBrave preferences - saved locally, applied immediately.</p>
 <section><h2>Appearance</h2><div id="themes"></div></section>
 <section><h2>Search engine</h2><div id="engines"></div><div id="suggestrow"></div><p class="note">Remote suggestions send the text you type in the address bar to Google's autocomplete endpoint (suggestqueries.google.com) over HTTP and show its completions. Requires the Google or DuckDuckGo search engine. Off by default - nothing is sent while off. Suggestions from your own history and bookmarks always work offline.</p></section>
-<section><h2>Privacy</h2><div class="kv" id="blocking"></div><div id="listrows"></div><div style="margin-top:10px"><button class="opt" id="updatelists" type="button">Update filter lists</button></div><p class="note">EasyList and EasyPrivacy update automatically from their canonical source (easylist.to) and fall back to the installed copy when offline. A bundled 16-domain tracker list always blocks unless Shields is down for the site or the blocker is off. Each .txt file in the filters folder of the RustBrave data directory is one enabled list (add your own with list-add). Nothing is sent to any RustBrave server.</p></section>
+<section><h2>Privacy</h2><div class="kv" id="blocking"></div><div id="listrows"></div><div style="margin-top:10px"><button class="opt" id="updatelists" type="button">Update filter lists</button></div><p class="note">EasyList and EasyPrivacy update automatically from their canonical source (easylist.to) and fall back to the installed copy when offline. A bundled 16-domain tracker list always blocks unless Shields is down for the site or the blocker is off. Each .txt file in the filters folder of the RustBrave data directory is one enabled list (add your own with list-add). Favicons are fetched by the browser itself and cached locally. Nothing is sent to any RustBrave server.</p></section>
 <section><h2>Clear browsing data</h2><div id="clears"></div><p class="note" id="cleared" hidden></p></section>
 <section><h2>About</h2><img class="slogo" src="@@LOGO@@" alt="RustBrave logo"><div class="kv" id="about"></div></section>"###;
 
