@@ -854,9 +854,13 @@ impl App {
         // Incognito new-tab pages show no bookmark chips: the normal
         // profile's list must not leak into a private context.
         let html = if incognito {
-            newtab_html(&Store::load(&PathBuf::from("")), self.theme)
+            newtab_html(
+                &Store::load(&PathBuf::from("")),
+                self.theme,
+                &HashMap::new(),
+            )
         } else {
-            newtab_html(&self.store, self.theme)
+            newtab_html(&self.store, self.theme, &self.favicons)
         };
         let Some(window) = self.window.as_ref() else {
             return;
@@ -3190,7 +3194,7 @@ fn register_tab_filter(
     }
 }
 
-fn newtab_html(store: &Store, theme: &str) -> String {
+fn newtab_html(store: &Store, theme: &str, favicons: &HashMap<String, String>) -> String {
     let bookmarks: Vec<serde_json::Value> = store
         .bookmarks
         .iter()
@@ -3198,6 +3202,29 @@ fn newtab_html(store: &Store, theme: &str) -> String {
         .take(24)
         .map(|b| serde_json::json!({"t": b.title, "u": b.url}))
         .collect();
+    // Top sites: most recent distinct hosts from history, with
+    // their cached favicons when available.
+    let mut seen_hosts = std::collections::HashSet::new();
+    let mut tops: Vec<serde_json::Value> = Vec::new();
+    for entry in store.history.iter().rev() {
+        let host = favicon::keyed_host(&entry.url);
+        if host.is_empty() || !seen_hosts.insert(host.clone()) {
+            continue;
+        }
+        let title = if entry.title.is_empty() {
+            host.clone()
+        } else {
+            entry.title.clone()
+        };
+        tops.push(serde_json::json!({
+            "t": title,
+            "u": entry.url,
+            "f": favicons.get(&host).cloned().unwrap_or_default(),
+        }));
+        if tops.len() >= 8 {
+            break;
+        }
+    }
     let mut html = String::from("<!doctype html><html lang=\"en\" data-theme=\"");
     html.push_str(theme);
     html.push_str("\"><head><meta charset=\"utf-8\">");
@@ -3210,11 +3237,12 @@ fn newtab_html(store: &Store, theme: &str) -> String {
     html.push_str(NEWTAB_BODY);
     html.push_str("<script>window.rbInternal=true;var B=");
     html.push_str(&js_json(&bookmarks));
+    html.push_str(";var T=");
+    html.push_str(&js_json(&tops));
     html.push_str(NEWTAB_TAIL);
     html
 }
 
-/// What the settings page needs to render its controls.
 /// One-line filter-list status for the Shields panel, e.g.
 /// "EasyList: 71,234 rules, updated 2026-12-15 · EasyPrivacy:
 /// bundled starter (40 rules)". Only catalogued lists and their
@@ -3244,6 +3272,51 @@ fn lists_status_text() -> String {
     parts.join(" \u{00B7} ")
 }
 
+/// Plain-text diagnostic summary for the Settings About section:
+/// versions, filter-list status, and verified counters only. Never
+/// includes history, cookies, URLs visited, or page content.
+fn diagnostics_text(app: &App) -> String {
+    let runtime = wry::webview_version().unwrap_or_else(|_| "unknown".to_string());
+    let (enabled, total, session) = {
+        let s = app.shared_block.lock().unwrap_or_else(|p| p.into_inner());
+        (s.enabled, s.total, s.session)
+    };
+    let proxy = app.proxy_port.map_or_else(
+        || "disabled".to_string(),
+        |port| format!("127.0.0.1:{port}"),
+    );
+    let mut out = format!(
+        "RustBrave {}\nWebView2 runtime: {runtime}\nData directory: {}\nProxy: {proxy}\nBlocker: {}\nVerified network blocks: {total} all time ({session} this session)\nSearch engine: {}\nRemote suggestions: {}\nFilter lists:\n",
+        env!("CARGO_PKG_VERSION"),
+        crate::store::data_dir().display(),
+        if enabled { "on" } else { "off" },
+        app.settings_engine.as_str(),
+        if app.suggest_remote { "on" } else { "off" },
+    );
+    for info in lists::infos() {
+        let rules = info.counts.map_or(0, |c| c.rules);
+        let updated = if info.starter {
+            "bundled starter".to_string()
+        } else if info.meta.updated_at > 0 {
+            lists::fmt_date(info.meta.updated_at)
+        } else {
+            "never".to_string()
+        };
+        let status = if info.meta.status.is_empty() {
+            "ok".to_string()
+        } else {
+            info.meta.status.clone()
+        };
+        out.push_str(&format!(
+            "  {} ({}): {rules} rules, updated {updated}, status {status}\n",
+            info.name, info.title
+        ));
+    }
+    out.push_str("Privacy: no history, cookies, page content, or credentials are included.\n");
+    out
+}
+
+/// What the settings page needs to render its controls.
 fn settings_payload(app: &App) -> serde_json::Value {
     app.flush_block_total();
     let lists: Vec<serde_json::Value> = lists::infos()
@@ -3285,6 +3358,7 @@ fn settings_payload(app: &App) -> serde_json::Value {
         "blocker_on": blocker_on,
         "blocked_total": blocked_total,
         "suggest_remote": app.suggest_remote,
+        "diag": diagnostics_text(app),
     })
 }
 
@@ -3418,7 +3492,7 @@ var rbWheelAcc=0,rbWheelTimer=0;
 document.addEventListener('wheel',function(e){try{if(!e.ctrlKey)return;e.preventDefault();rbWheelAcc+=e.deltaY;if(rbWheelTimer)clearTimeout(rbWheelTimer);rbWheelTimer=setTimeout(function(){var a=rbWheelAcc;rbWheelAcc=0;if(a<=-40)window.ipc.postMessage('key\tzoomin');else if(a>=40)window.ipc.postMessage('key\tzoomout');},120);}catch(x){}},{capture:true,passive:false});
 }catch(e){}"###;
 
-const NEWTAB_CSS: &str = r###"<style>:root{--nt-bg:#f6f2ea;--nt-fg:#201a15;--nt-dim:#6b6259;--nt-border:#e3dccd;--nt-hover:#f3eee3;--nt-card:#fffdf8;--nt-accent:#c14e08;--nt-accent-h:#a03f06;--nt-accent-a:#8a3605;--nt-accent-fg:#ffffff;--nt-focus:#c14e08}html[data-theme="dark"]{--nt-bg:#16130f;--nt-fg:#f2ead9;--nt-dim:#b3a893;--nt-border:#3d362c;--nt-hover:#2e2822;--nt-card:#262019;--nt-accent:#ff8a3d;--nt-accent-h:#ffa05e;--nt-accent-a:#ff8a3d;--nt-accent-fg:#2a1503;--nt-focus:#ff8a3d}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:var(--nt-bg);color:var(--nt-fg);display:flex;flex-direction:column;align-items:center;padding-top:15vh;transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:46px;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}.sub{color:var(--nt-dim);margin-bottom:28px}form{position:relative;display:flex;width:min(640px,84vw)}input{flex:1;height:48px;border-radius:24px;border:1px solid var(--nt-border);padding:0 20px;font-size:16px;font-family:inherit;outline:none;background:transparent;color:var(--nt-fg);transition:border-color .12s ease-out,box-shadow .12s ease-out,background-color .12s ease-out}input:focus{border-color:var(--nt-focus);background:var(--nt-card);box-shadow:0 1px 6px rgba(32,33,36,.18)}button.go{margin-left:10px;height:48px;padding:0 22px;border-radius:24px;border:none;background:var(--nt-accent);color:var(--nt-accent-fg);font-size:15px;cursor:pointer;transition:background-color .12s ease-out,transform .15s ease-out}button.go:hover{background:var(--nt-accent-h)}button.go:active{background:var(--nt-accent-a);transform:scale(.96)}#marks{margin-top:34px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;width:min(760px,90vw)}.mark{border:1px solid var(--nt-border);background:var(--nt-card);box-shadow:0 1px 3px rgba(58,42,20,.08);border-radius:18px;padding:8px 16px;font-size:13px;cursor:pointer;color:var(--nt-fg);transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out;animation:markIn .22s ease-out both}.mark:hover{background:var(--nt-hover)}.mark:active{transform:scale(.96)}.mark:focus-visible,button.go:focus-visible,input:focus-visible{outline:2px solid var(--nt-focus);outline-offset:2px}@keyframes markIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.logo{width:112px;height:112px;object-fit:contain;margin-bottom:2px;animation:markIn .22s ease-out both}#suggest{position:absolute;left:0;right:0;top:calc(100% + 8px);background:var(--nt-card);border:1px solid var(--nt-border);border-radius:14px;box-shadow:0 12px 32px rgba(58,42,20,.16);padding:6px;z-index:20;max-height:330px;overflow-y:auto;box-sizing:border-box;text-align:left}
+const NEWTAB_CSS: &str = r###"<style>:root{--nt-bg:#f6f2ea;--nt-fg:#201a15;--nt-dim:#6b6259;--nt-border:#e3dccd;--nt-hover:#f3eee3;--nt-card:#fffdf8;--nt-accent:#c14e08;--nt-accent-h:#a03f06;--nt-accent-a:#8a3605;--nt-accent-fg:#ffffff;--nt-focus:#c14e08}html[data-theme="dark"]{--nt-bg:#16130f;--nt-fg:#f2ead9;--nt-dim:#b3a893;--nt-border:#3d362c;--nt-hover:#2e2822;--nt-card:#262019;--nt-accent:#ff8a3d;--nt-accent-h:#ffa05e;--nt-accent-a:#ff8a3d;--nt-accent-fg:#2a1503;--nt-focus:#ff8a3d}body{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:var(--nt-bg);color:var(--nt-fg);display:flex;flex-direction:column;align-items:center;padding-top:15vh;transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:46px;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}.sub{color:var(--nt-dim);margin-bottom:28px}form{position:relative;display:flex;width:min(640px,84vw)}input{flex:1;height:48px;border-radius:24px;border:1px solid var(--nt-border);padding:0 20px;font-size:16px;font-family:inherit;outline:none;background:transparent;color:var(--nt-fg);transition:border-color .12s ease-out,box-shadow .12s ease-out,background-color .12s ease-out}input:focus{border-color:var(--nt-focus);background:var(--nt-card);box-shadow:0 1px 6px rgba(32,33,36,.18)}button.go{margin-left:10px;height:48px;padding:0 22px;border-radius:24px;border:none;background:var(--nt-accent);color:var(--nt-accent-fg);font-size:15px;cursor:pointer;transition:background-color .12s ease-out,transform .15s ease-out}button.go:hover{background:var(--nt-accent-h)}button.go:active{background:var(--nt-accent-a);transform:scale(.96)}#marks{margin-top:34px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;width:min(760px,90vw)}#tops{margin-top:14px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;width:min(760px,90vw)}.mark{border:1px solid var(--nt-border);background:var(--nt-card);box-shadow:0 1px 3px rgba(58,42,20,.08);border-radius:18px;padding:8px 16px;font-size:13px;cursor:pointer;color:var(--nt-fg);transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out;animation:markIn .22s ease-out both}.mark:hover{background:var(--nt-hover)}.mark:active{transform:scale(.96)}.mark:focus-visible,button.go:focus-visible,input:focus-visible{outline:2px solid var(--nt-focus);outline-offset:2px}@keyframes markIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.logo{width:112px;height:112px;object-fit:contain;margin-bottom:2px;animation:markIn .22s ease-out both}#suggest{position:absolute;left:0;right:0;top:calc(100% + 8px);background:var(--nt-card);border:1px solid var(--nt-border);border-radius:14px;box-shadow:0 12px 32px rgba(58,42,20,.16);padding:6px;z-index:20;max-height:330px;overflow-y:auto;box-sizing:border-box;text-align:left}
 .sugg{display:flex;align-items:center;gap:10px;width:100%;border:none;background:transparent;padding:7px 9px;border-radius:9px;cursor:pointer;font-size:13px;color:var(--nt-fg);font-family:inherit;text-align:left}
 .sugg:hover{background:var(--nt-hover)}
 .sugg.sel{background:var(--nt-hover)}
@@ -3426,7 +3500,7 @@ const NEWTAB_CSS: &str = r###"<style>:root{--nt-bg:#f6f2ea;--nt-fg:#201a15;--nt-
 .sugg .sgu{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--nt-dim)}
 @media (prefers-reduced-motion: reduce){button.go:active,.mark:active{transform:none}.mark,.logo{animation:none}}</style>"###;
 
-const NEWTAB_BODY: &str = r###"<h1>RustBrave</h1><div class="sub">Fastest, lightest - private by default.</div><form id="f"><input id="q" placeholder="Search Google or enter a URL" autocomplete="off" role="searchbox" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button class="go" type="submit">Search</button><div id="suggest" role="listbox" aria-label="Suggestions" hidden></div></form><div id="marks"></div>"###;
+const NEWTAB_BODY: &str = r###"<h1>RustBrave</h1><div class="sub">Fastest, lightest - private by default.</div><form id="f"><input id="q" placeholder="Search Google or enter a URL" autocomplete="off" role="searchbox" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button class="go" type="submit">Search</button><div id="suggest" role="listbox" aria-label="Suggestions" hidden></div></form><div id="marks"></div><div id="tops" aria-label="Top sites"></div>"###;
 
 const NEWTAB_TAIL: &str = r###";function rbIpc(m){try{window.ipc.postMessage(m);}catch(e){}}
 var q=document.getElementById('q'),sugBox=document.getElementById('suggest'),sugItems=[],sugSel=-1,sugTimer=0;
@@ -3439,6 +3513,7 @@ q.addEventListener('blur',function(){setTimeout(rbSugHide,150);});
 q.addEventListener('keydown',function(e){if(e.key==='ArrowDown'&&sugItems.length){e.preventDefault();sugSel=(sugSel+1)%sugItems.length;rbSugRender();}else if(e.key==='ArrowUp'&&sugItems.length){e.preventDefault();sugSel=(sugSel<=0?sugItems.length-1:sugSel-1);rbSugRender();}else if(e.key==='Escape'){rbSugHide();}});
 document.getElementById('f').onsubmit=function(e){e.preventDefault();var v=q.value;if(sugSel>=0&&sugItems[sugSel])v=sugItems[sugSel].u;rbIpc('go\t'+v);rbSugHide();};
 (function(){var c=document.getElementById('marks');B.forEach(function(b,i){var btn=document.createElement('button');btn.className='mark';btn.textContent=b.t||b.u;btn.style.animationDelay=(i*30)+'ms';btn.onclick=function(){rbIpc('go\t'+b.u);};c.appendChild(btn);});})();
+(function(){var c=document.getElementById('tops');if(!c||typeof T==='undefined')return;T.forEach(function(b,i){var btn=document.createElement('button');btn.className='mark';btn.style.animationDelay=((i+4)*30)+'ms';if(b.f){var img=document.createElement('img');img.src=b.f;img.alt='';img.draggable=false;img.style.cssText='width:14px;height:14px;vertical-align:-2px;margin-right:7px';btn.appendChild(img);}var s=document.createElement('span');s.textContent=b.t||b.u;btn.appendChild(s);btn.onclick=function(){rbIpc('go\t'+b.u);};c.appendChild(btn);});})();
 </script></body></html>"###;
 
 const SETTINGS_CSS: &str = r###"<style>:root{--s-bg:#f6f2ea;--s-fg:#201a15;--s-dim:#6b6259;--s-border:#e3dccd;--s-card:#fffdf8;--s-hover:#f3eee3;--s-accent:#b0450a;--s-accent-soft:#fbe9d9;--s-danger:#b3261e}html[data-theme="dark"]{--s-bg:#16130f;--s-fg:#f2ead9;--s-dim:#b3a893;--s-border:#3d362c;--s-card:#211c17;--s-hover:#2e2822;--s-accent:#ff8a3d;--s-accent-soft:#3a2a1c;--s-danger:#f28b82}body{margin:0;padding:32px 6vw 48px;font-family:'Segoe UI',system-ui,sans-serif;background:var(--s-bg);color:var(--s-fg);transition:background-color .2s ease-out,color .2s ease-out}h1{font-size:30px;font-weight:600;margin:0 0 6px}.lead{color:var(--s-dim);font-size:14px;margin:0 0 26px}section{background:var(--s-card);border:1px solid var(--s-border);border-radius:12px;box-shadow:0 1px 3px rgba(58,42,20,.07);padding:18px 22px;margin-bottom:16px;max-width:860px;animation:secIn .24s ease-out both}section:nth-of-type(2){animation-delay:40ms}section:nth-of-type(3){animation-delay:80ms}section:nth-of-type(4){animation-delay:120ms}section:nth-of-type(5){animation-delay:160ms}h2{font-size:14px;font-weight:600;margin:0 0 12px;color:var(--s-fg)}.opt{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--s-border);background:transparent;color:var(--s-fg);border-radius:18px;padding:8px 18px;font-size:13px;cursor:pointer;margin:0 10px 8px 0;transition:background-color .12s ease-out,border-color .12s ease-out,transform .15s ease-out}.opt:hover{background:var(--s-hover)}.opt:active{transform:scale(.97)}.opt.on{border-color:var(--s-accent);color:var(--s-accent);background:var(--s-accent-soft);font-weight:600}.opt:focus-visible{outline:2px solid var(--s-accent);outline-offset:2px}.note{color:var(--s-dim);font-size:13px;margin:8px 0 0;line-height:1.5}.lrow{display:flex;gap:12px;font-size:13px;padding:5px 2px;border-bottom:1px solid var(--s-border)}.lrow:last-child{border-bottom:none}.lname{font-weight:600}.lstat{color:var(--s-dim)}.kv{font-size:13px;color:var(--s-dim);margin:4px 0}.kv b{color:var(--s-fg);font-weight:600}@keyframes secIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}.slogo{width:72px;height:72px;object-fit:contain;display:block;margin-bottom:12px}@media (prefers-reduced-motion: reduce){section{animation:none}.opt:active{transform:none}}</style>"###;
@@ -3448,10 +3523,10 @@ const SETTINGS_BODY: &str = r###"<h1>Settings</h1><p class="lead">RustBrave pref
 <section><h2>Search engine</h2><div id="engines"></div><div id="suggestrow"></div><p class="note">Remote suggestions send the text you type in the address bar to Google's autocomplete endpoint (suggestqueries.google.com) over HTTP and show its completions. Requires the Google or DuckDuckGo search engine. Off by default - nothing is sent while off. Suggestions from your own history and bookmarks always work offline.</p></section>
 <section><h2>Privacy</h2><div class="kv" id="blocking"></div><div id="listrows"></div><div style="margin-top:10px"><button class="opt" id="updatelists" type="button">Update filter lists</button></div><p class="note">EasyList and EasyPrivacy update automatically from their canonical source (easylist.to) and fall back to the installed copy when offline. A bundled 16-domain tracker list always blocks unless Shields is down for the site or the blocker is off. Each .txt file in the filters folder of the RustBrave data directory is one enabled list (add your own with list-add). Favicons are fetched by the browser itself and cached locally. Nothing is sent to any RustBrave server.</p></section>
 <section><h2>Clear browsing data</h2><div id="clears"></div><p class="note" id="cleared" hidden></p></section>
-<section><h2>About</h2><img class="slogo" src="@@LOGO@@" alt="RustBrave logo"><div class="kv" id="about"></div></section>"###;
+<section><h2>About</h2><img class="slogo" src="@@LOGO@@" alt="RustBrave logo"><div class="kv" id="about"></div><h2 style="margin-top:22px">Diagnostics</h2><pre id="diag" style="white-space:pre-wrap;font-size:12px;line-height:1.55;background:var(--s-hover);border-radius:10px;padding:12px 14px;overflow:auto"></pre><div style="margin-top:10px"><button class="opt" id="copydiag" type="button">Copy diagnostics</button></div><p class="note">Safe to share when reporting a problem: versions, list status, and counts only - never history, cookies, or page content.</p></section>"###;
 
 const SETTINGS_TAIL: &str = r###";function rbIpc(m){try{window.ipc.postMessage(m);}catch(e){}}
-function opt(label,on){var b=document.createElement('button');b.className='opt'+(on?' on':'');b.textContent=label;return b;}
+function opt(label,on){var b=document.createElement('button');b.className='opt'+(on?' on':'');b.setAttribute('aria-pressed',on?'true':'false');b.textContent=label;return b;}
 function render(d){document.getElementById('themes').innerHTML='';document.getElementById('engines').innerHTML='';document.getElementById('clears').innerHTML='';document.getElementById('listrows').innerHTML='';
 [['light','Light'],['dark','Dark'],['system','Follow system']].forEach(function(p){var b=opt(p[1],d.theme===p[0]);b.onclick=function(){rbIpc('settheme\t'+p[0]);};document.getElementById('themes').appendChild(b);});
 [['google','Google'],['duckduckgo','DuckDuckGo'],['brave','Brave Search']].forEach(function(p){var b=opt(p[1],d.engine===p[0]);b.onclick=function(){rbIpc('engine\t'+p[0]);};document.getElementById('engines').appendChild(b);});
@@ -3459,7 +3534,7 @@ var srow=document.getElementById('suggestrow');srow.innerHTML='';var stx=documen
 var bl=document.getElementById('blocking');bl.innerHTML='';var btxt=document.createElement('span');btxt.innerHTML='Blocker <b>'+(d.blocker_on?'on':'off')+'</b> - '+d.lists.length+' list'+(d.lists.length===1?'':'s')+' loaded. Blocked <b>'+d.blocked_total+'</b> all time.';bl.appendChild(btxt);[['on','Blocker on'],['off','Blocker off']].forEach(function(p){var b=opt(p[1],(p[0]==='on')===!!d.blocker_on);b.onclick=function(){rbIpc('setblocker\t'+p[0]);};bl.appendChild(document.createTextNode(' '));bl.appendChild(b);});
 (d.lists||[]).forEach(function(l){var row=document.createElement('div');row.className='lrow';var n=document.createElement('span');n.className='lname';n.textContent=l.title||l.name;row.appendChild(n);var s=document.createElement('span');s.className='lstat';var st='unreadable';if(l.ok){st=l.rules+' basic rules, '+l.skipped+' advanced lines';if(l.starter)st+=' (bundled starter - update for full coverage)';else if(l.updated)st+=' \u00B7 updated '+l.updated+(l.version?' \u00B7 v'+l.version:'');}if(l.status&&l.status.indexOf('error:')===0)st+=' \u00B7 update failed, keeping last good copy';s.textContent=st;row.appendChild(s);document.getElementById('listrows').appendChild(row);});var ub=document.getElementById('updatelists');if(ub)ub.onclick=function(){rbIpc('updatelists');ub.textContent='Updating\u2026';};
 [['history','History'],['downloads','Downloads list'],['favicons','Favicon cache']].forEach(function(p){var b=opt(p[1],false);b.onclick=function(){rbIpc('cleardata\t'+p[0]);};document.getElementById('clears').appendChild(b);});
-document.getElementById('about').innerHTML='RustBrave <b>v'+d.version+'</b> &middot; engine <b>'+d.engine_name+'</b> &middot; executable <b>'+d.exe+'</b>';}
+document.getElementById('about').innerHTML='RustBrave <b>v'+d.version+'</b> &middot; engine <b>'+d.engine_name+'</b> &middot; executable <b>'+d.exe+'</b>';var dg=document.getElementById('diag');if(dg)dg.textContent=d.diag||'';var cd=document.getElementById('copydiag');if(cd)cd.onclick=function(){var t=d.diag||'';if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){cd.textContent='Copied';setTimeout(function(){cd.textContent='Copy diagnostics';},1600);},function(){});}else if(dg){var r=document.createRange();r.selectNodeContents(dg);var s=window.getSelection();s.removeAllRanges();s.addRange(r);}};}
 window.rbSettingsData=function(d){render(d);};
 render(D);
 </script></body></html>"###;
@@ -3566,28 +3641,28 @@ body,#toolbar,#panel,#dlpanel,#findbar{transition:none}
 }
 </style></head><body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol><symbol id="i-fwd" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol><symbol id="i-reload" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol><symbol id="i-home" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol><symbol id="i-star" viewBox="0 0 24 24"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/></symbol><symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol><symbol id="i-find" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol><symbol id="i-dl" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol><symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol><symbol id="i-incognito" viewBox="0 0 24 24"><circle cx="6" cy="15" r="4"/><circle cx="18" cy="15" r="4"/><path d="M14 15a2 2 0 0 0-2-2 2 2 0 0 0-2 2"/><path d="M2.5 13 5 7c.7-1.3 1.4-2 3-2"/><path d="M21.5 13 19 7c-.7-1.3-1.5-2-3-2"/><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol><symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol><symbol id="i-volx" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></symbol><symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 4 14 8-14 8z"/></symbol><symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 4v16"/><path d="M15 4v16"/></symbol></svg>
-<div id="tabbar"><div id="tabs"></div><button id="newtabbtn" title="New tab" aria-label="New tab"><svg class="ic"><use href="#i-plus"/></svg></button><button id="incognitobtn" title="New incognito tab" aria-label="New incognito tab"><svg class="ic"><use href="#i-incognito"/></svg></button></div>
+<div id="tabbar"><div id="tabs" role="tablist" aria-label="Tabs"></div><button id="newtabbtn" title="New tab" aria-label="New tab"><svg class="ic"><use href="#i-plus"/></svg></button><button id="incognitobtn" title="New incognito tab" aria-label="New incognito tab"><svg class="ic"><use href="#i-incognito"/></svg></button></div>
 <div id="toolbar">
 <button class="tbtn" id="back" title="Back" aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
 <button class="tbtn" id="fwd" title="Forward" aria-label="Forward"><svg class="ic"><use href="#i-fwd"/></svg></button>
 <button class="tbtn" id="reload" title="Reload" aria-label="Reload"><svg class="ic"><use href="#i-reload"/></svg></button>
 <button class="tbtn" id="home" title="Home" aria-label="Home"><svg class="ic"><use href="#i-home"/></svg></button>
-<div class="addrwrap"><input id="addr" placeholder="Search Google or enter a URL" autocomplete="off" spellcheck="false" role="searchbox" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button id="shieldbtn" class="sbtn" title="Shields" aria-label="Shields"><svg class="ic"><use href="#i-shield"/></svg></button></div>
-<button class="tbtn" id="mediabtn" title="Media" aria-label="Media" hidden><svg class="ic"><use href="#i-music"/></svg></button><button class="tbtn" id="star" title="Bookmark" aria-label="Bookmark"><svg class="ic"><use href="#i-star"/></svg></button>
+<div class="addrwrap"><input id="addr" placeholder="Search Google or enter a URL" autocomplete="off" spellcheck="false" role="searchbox" aria-label="Address and search" aria-expanded="false" aria-haspopup="listbox" aria-autocomplete="list"><button id="shieldbtn" class="sbtn" title="Shields" aria-label="Shields" aria-expanded="false" aria-haspopup="true"><svg class="ic"><use href="#i-shield"/></svg></button></div>
+<button class="tbtn" id="mediabtn" title="Media" aria-label="Media" hidden><svg class="ic"><use href="#i-music"/></svg></button><button class="tbtn" id="star" title="Bookmark" aria-label="Bookmark this page" aria-pressed="false"><svg class="ic"><use href="#i-star"/></svg></button>
 <button class="tbtn" id="historybtn" title="History and bookmarks" aria-label="History and bookmarks"><svg class="ic"><use href="#i-history"/></svg></button>
 
 <button class="tbtn" id="dlbtn" title="Downloads" aria-label="Downloads"><svg class="ic"><use href="#i-dl"/></svg></button>
 <button class="tbtn" id="settingsbtn" title="Settings" aria-label="Settings"><svg class="ic"><use href="#i-settings"/></svg></button>
 <button class="tbtn" id="zoomout" title="Zoom out" aria-label="Zoom out"><svg class="ic"><use href="#i-minus"/></svg></button>
-<span id="zoomlabel">100%</span>
+<span id="zoomlabel" role="status" aria-label="Zoom level">100%</span>
 <button class="tbtn" id="zoomin" title="Zoom in" aria-label="Zoom in"><svg class="ic"><use href="#i-plus"/></svg></button>
 </div>
-<div id="findbar" hidden><input id="findtext" placeholder="Find in page" autocomplete="off"><button class="tbtn" id="findnext" title="Find next" aria-label="Find next"><svg class="ic"><use href="#i-fwd"/></svg></button><button class="tbtn" id="findclose" title="Close find" aria-label="Close find"><svg class="ic"><use href="#i-x"/></svg></button></div>
+<div id="findbar" hidden><input id="findtext" placeholder="Find in page" aria-label="Find in page" autocomplete="off"><button class="tbtn" id="findnext" title="Find next" aria-label="Find next"><svg class="ic"><use href="#i-fwd"/></svg></button><button class="tbtn" id="findclose" title="Close find" aria-label="Close find"><svg class="ic"><use href="#i-x"/></svg></button></div>
 <div id="panel" hidden></div>
 <div id="dlpanel" hidden></div>
 <div id="shieldpanel" class="pop" hidden></div>
 <div id="mediapanel" class="pop" hidden></div>
-<div id="loadbar"></div>
+<div id="loadbar" role="progressbar" aria-label="Page loading" aria-hidden="true"></div>
 <script>
 var addr=document.getElementById('addr');
 function rbIpc(m){try{window.ipc.postMessage(m);}catch(e){}}
@@ -3607,7 +3682,7 @@ if(e.key==='ArrowUp'&&sugItems.length){e.preventDefault();sugSel=(sugSel<=0?sugI
 if(e.key==='Escape'){rbSugHide();return;}
 if(e.key==='Enter'){if(sugSel>=0&&sugItems[sugSel]){rbIpc('go\t'+sugItems[sugSel].u);}else{rbIpc('go\t'+addr.value);}rbSugHide();}
 });
-document.addEventListener('keydown',function(e){try{if(e.ctrlKey&&!e.altKey){var k=(e.key||'').toLowerCase();if(k==='f'){e.preventDefault();rbIpc('findtoggle');}else if(k==='l'){e.preventDefault();addr.focus();addr.select();}}}catch(err){}});
+document.addEventListener('keydown',function(e){try{if(e.ctrlKey&&!e.altKey){var k=(e.key||'').toLowerCase();if(k==='f'){e.preventDefault();rbIpc('findtoggle');}else if(k==='l'){e.preventDefault();addr.focus();addr.select();}else if(k==='t'){e.preventDefault();rbIpc('key\tnewtab');}else if(k==='w'){e.preventDefault();rbIpc('key\tclosetab');}else if(k==='n'&&e.shiftKey){e.preventDefault();rbIpc('key\tincognito');}else if(k==='tab'){e.preventDefault();rbIpc('key\t'+(e.shiftKey?'cycleprev':'cyclenext'));}}}catch(err){}});
 document.getElementById('back').onclick=function(){rbIpc('back');};
 document.getElementById('fwd').onclick=function(){rbIpc('forward');};
 document.getElementById('reload').onclick=function(){rbIpc('reload');};
@@ -3625,17 +3700,17 @@ document.getElementById('newtabbtn').onclick=function(){rbIpc('newtab');};
 document.getElementById('incognitobtn').onclick=function(){rbIpc('incognito');};
 var findtext=document.getElementById('findtext');
 findtext.addEventListener('input',function(){rbIpc('find\t'+findtext.value);});
-findtext.addEventListener('keydown',function(e){if(e.key==='Enter'){rbIpc('findnext');}});
+findtext.addEventListener('keydown',function(e){if(e.key==='Enter'){rbIpc('findnext');}else if(e.key==='Escape'){rbIpc('findtoggle');}});
 document.getElementById('findnext').onclick=function(){rbIpc('findnext');};
 document.getElementById('findclose').onclick=function(){rbIpc('findtoggle');};
 var rbSeen={};
-window.rbTabs=function(tabs){var c=document.getElementById('tabs');var seen={};(tabs||[]).forEach(function(t){seen['t'+t.id]=true;});var fresh=[];(tabs||[]).forEach(function(t){if(!rbSeen['t'+t.id])fresh.push(t.id);});rbSeen=seen;c.innerHTML='';function favEl(t){if(t.loading){var s=document.createElement('span');s.className='spin';return s;}if(t.fav){var img=document.createElement('img');img.className='tabfav';img.src=t.fav;img.alt='';img.draggable=false;return img;}if(t.tile){var d=document.createElement('span');d.className='tile';d.style.background=t.tile.c;d.textContent=t.tile.l;return d;}return null;}(tabs||[]).forEach(function(t){var b=document.createElement('button');b.className='tab'+(t.a?' active':'')+(t.inc?' incognito':'')+(fresh.indexOf(t.id)>=0?' tab-in':'');var f=favEl(t);if(f)b.appendChild(f);var s=document.createElement('span');s.className='tabtitle';s.textContent=t.t;b.appendChild(s);if(t.aud){var au=document.createElement('span');au.className='aud'+(t.mut?' muted':'');au.setAttribute('role','button');au.setAttribute('aria-label','Toggle tab sound');au.title='Toggle sound';au.innerHTML='<svg class="ic"><use href="#i-vol'+(t.mut?'x':'')+'"/></svg>';au.onclick=function(e){e.stopPropagation();rbIpc('tabmute\t'+t.id);};b.appendChild(au);}var x=document.createElement('span');x.className='tabclose';x.innerHTML='<svg class="ic"><use href="#i-x"/></svg>';x.title='Close tab';x.setAttribute('aria-label','Close tab');x.onclick=function(e){e.stopPropagation();var reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;if(reduce){rbIpc('closetab\t'+t.id);return;}b.classList.add('closing');setTimeout(function(){rbIpc('closetab\t'+t.id);},130);};b.appendChild(x);b.onclick=function(){rbIpc('tab\t'+t.id);};c.appendChild(b);});};
+window.rbTabs=function(tabs){var c=document.getElementById('tabs');var seen={};(tabs||[]).forEach(function(t){seen['t'+t.id]=true;});var fresh=[];(tabs||[]).forEach(function(t){if(!rbSeen['t'+t.id])fresh.push(t.id);});rbSeen=seen;c.innerHTML='';function favEl(t){if(t.loading){var s=document.createElement('span');s.className='spin';return s;}if(t.fav){var img=document.createElement('img');img.className='tabfav';img.src=t.fav;img.alt='';img.draggable=false;return img;}if(t.tile){var d=document.createElement('span');d.className='tile';d.style.background=t.tile.c;d.textContent=t.tile.l;return d;}return null;}(tabs||[]).forEach(function(t){var b=document.createElement('button');b.className='tab'+(t.a?' active':'')+(t.inc?' incognito':'')+(fresh.indexOf(t.id)>=0?' tab-in':'');b.setAttribute('role','tab');b.setAttribute('aria-selected',t.a?'true':'false');b.title=t.t;var f=favEl(t);if(f)b.appendChild(f);var s=document.createElement('span');s.className='tabtitle';s.textContent=t.t;b.appendChild(s);if(t.aud){var au=document.createElement('span');au.className='aud'+(t.mut?' muted':'');au.setAttribute('role','button');au.setAttribute('aria-label','Toggle tab sound');au.title='Toggle sound';au.innerHTML='<svg class="ic"><use href="#i-vol'+(t.mut?'x':'')+'"/></svg>';au.onclick=function(e){e.stopPropagation();rbIpc('tabmute\t'+t.id);};b.appendChild(au);}var x=document.createElement('span');x.className='tabclose';x.innerHTML='<svg class="ic"><use href="#i-x"/></svg>';x.title='Close tab';x.setAttribute('aria-label','Close tab');x.onclick=function(e){e.stopPropagation();var reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;if(reduce){rbIpc('closetab\t'+t.id);return;}b.classList.add('closing');setTimeout(function(){rbIpc('closetab\t'+t.id);},130);};b.appendChild(x);b.onclick=function(){rbIpc('tab\t'+t.id);};c.appendChild(b);});};
 window.rbAddr=function(u){if(document.activeElement!==addr){addr.value=u||'';}};
-window.rbStar=function(b){document.getElementById('star').classList.toggle('on',!!b);};
+window.rbStar=function(b){var s=document.getElementById('star');s.classList.toggle('on',!!b);s.setAttribute('aria-pressed',b?'true':'false');};
 window.rbZoom=function(p){document.getElementById('zoomlabel').textContent=p+'%';};
 window.rbFind=function(v){document.getElementById('findbar').hidden=!v;document.body.classList.toggle('find-open',!!v);};
 window.rbTheme=function(n){var h=document.documentElement;if(h.dataset.theme===n)return;var reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;if(!reduce)h.classList.add('theming');h.dataset.theme=n;if(!reduce)setTimeout(function(){h.classList.remove('theming');},280);};
-window.rbLoading=function(v){document.getElementById('loadbar').classList.toggle('on',!!v);};
+window.rbLoading=function(v){var lb=document.getElementById('loadbar');lb.classList.toggle('on',!!v);lb.setAttribute('aria-hidden',v?'false':'true');};
 window.rbHistory=function(h){var p=document.getElementById('panel');p.innerHTML='';function sec(name,items){var hd=document.createElement('div');hd.className='psec';hd.textContent=name;p.appendChild(hd);if(!items||!items.length){var d=document.createElement('div');d.className='pempty';d.textContent='(empty)';p.appendChild(d);} (items||[]).forEach(function(it){var b=document.createElement('button');b.className='prow';var t=document.createElement('span');t.className='ptitle';t.textContent=it.t||it.u;b.appendChild(t);var u=document.createElement('span');u.className='purl';u.textContent=it.u;b.appendChild(u);b.onclick=function(){rbIpc('go\t'+it.u);};p.appendChild(b);});}sec('Bookmarks',h.bookmarks);sec('History',h.history);p.hidden=false;};
 window.rbDownloads=function(items){var p=document.getElementById('dlpanel');p.innerHTML='';var hd=document.createElement('div');hd.className='psec';hd.textContent='Downloads';p.appendChild(hd);var clr=document.createElement('button');clr.className='tbtn wide';clr.textContent='Clear finished';clr.onclick=function(){rbIpc('dlclear');};p.appendChild(clr);if(!items||!items.length){var d=document.createElement('div');d.className='pempty';d.textContent='(no downloads yet)';p.appendChild(d);} (items||[]).forEach(function(it){var row=document.createElement('div');row.className='prow';var t=document.createElement('span');t.className='ptitle';t.textContent=it.t;row.appendChild(t);var s=document.createElement('span');s.className='purl';s.textContent=it.s+(it.sz?' \u00B7 '+it.sz:'');row.appendChild(s);function btn(label,msg){var b=document.createElement('button');b.className='tbtn wide';b.textContent=label;b.onclick=function(){rbIpc(msg);};row.appendChild(b);}if(it.held){btn('Keep anyway','dlkeep\t'+it.id);btn('Discard','dldiscard\t'+it.id);}if(it.complete){btn('Open','dlopen\t'+it.id);btn('Folder','dlfolder\t'+it.id);}p.appendChild(row);});p.hidden=false;};
 window.rbDownloadsHide=function(){document.getElementById('dlpanel').hidden=true;};
@@ -3660,8 +3735,9 @@ if(d.jserr){var je=document.createElement('div');je.className='snote';je.textCon
 if(!d.on){var off=document.createElement('div');off.className='snote';off.textContent='The blocker is off - turn it on in Settings.';p.appendChild(off);}
 var note=document.createElement('div');note.className='snote';note.textContent='If this site seems broken, try Shields down.';p.appendChild(note);
 var adv=document.createElement('button');adv.className='sadv';adv.innerHTML='<svg class="ic"><use href="#i-settings"/></svg>';var as=document.createElement('span');as.textContent='Advanced options';adv.appendChild(as);var ch=document.createElement('span');ch.textContent='>';adv.appendChild(ch);adv.onclick=function(){rbIpc('settings');};p.appendChild(adv);
+var sb0=document.getElementById('shieldbtn');if(sb0)sb0.setAttribute('aria-expanded','true');
 p.hidden=false;};
-window.rbShieldsHide=function(){var p=document.getElementById('shieldpanel');if(p)p.hidden=true;};
+window.rbShieldsHide=function(){var p=document.getElementById('shieldpanel');if(p)p.hidden=true;var sb=document.getElementById('shieldbtn');if(sb)sb.setAttribute('aria-expanded','false');};
 window.rbMediaBtn=function(d){var b=document.getElementById('mediabtn');if(b)b.hidden=!((d&&d.items)||[]).length;};
 window.rbMedia=function(d){var b=document.getElementById('mediabtn');var items=(d&&d.items)||[];if(b)b.hidden=!items.length;
 var p=document.getElementById('mediapanel');if(!p)return;
@@ -3688,7 +3764,7 @@ window.addEventListener('load',function(){rbIpc('ready');});
 /// `refresh_chrome` can evaluate the same panel scripts into either
 /// webview. The popup window is opaque (no transparency): the page
 /// background is the panel surface color.
-const PANEL_HTML: &str = r###"<!doctype html><html data-theme="light"><head><meta charset="utf-8"><style>
+const PANEL_HTML: &str = r###"<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><style>
 :root{--fg:#201a15;--fg-dim:#6b6259;--fg-faint:#7d6f61;--border:#e3dccd;--hover:#f3eee3;--press:#eae2d0;--accent:#c14e08;--panel:#fffdf8;--focus:#c14e08}
 html[data-theme="dark"]{--fg:#f2ead9;--fg-dim:#b3a893;--fg-faint:#8f8672;--border:#3d362c;--hover:#2e2822;--press:#3b342b;--accent:#ff8a3d;--panel:#262019;--focus:#ff8a3d}
 html,body{height:100%}
@@ -3774,8 +3850,9 @@ if(d.jserr){var je=document.createElement('div');je.className='snote';je.textCon
 if(!d.on){var off=document.createElement('div');off.className='snote';off.textContent='The blocker is off - turn it on in Settings.';p.appendChild(off);}
 var note=document.createElement('div');note.className='snote';note.textContent='If this site seems broken, try Shields down.';p.appendChild(note);
 var adv=document.createElement('button');adv.className='sadv';adv.innerHTML='<svg class="ic"><use href="#i-settings"/></svg>';var as=document.createElement('span');as.textContent='Advanced options';adv.appendChild(as);var ch=document.createElement('span');ch.textContent='>';adv.appendChild(ch);adv.onclick=function(){rbIpc('settings');};p.appendChild(adv);
+var sb0=document.getElementById('shieldbtn');if(sb0)sb0.setAttribute('aria-expanded','true');
 p.hidden=false;};
-window.rbShieldsHide=function(){var p=document.getElementById('shieldpanel');if(p)p.hidden=true;};
+window.rbShieldsHide=function(){var p=document.getElementById('shieldpanel');if(p)p.hidden=true;var sb=document.getElementById('shieldbtn');if(sb)sb.setAttribute('aria-expanded','false');};
 window.rbMedia=function(d){var items=(d&&d.items)||[];
 var p=document.getElementById('mediapanel');if(!p)return;
 if(!d||!d.open||!items.length){p.hidden=true;return;}
