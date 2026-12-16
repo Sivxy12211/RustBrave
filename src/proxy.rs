@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,12 +24,39 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::core;
 
 const MAX_HEAD: usize = 64 * 1024;
+/// Concurrent worker connections. A loaded page keeps a handful per
+/// host; 256 leaves generous headroom while stopping a local process
+/// from exhausting threads/file handles through this proxy.
+const MAX_CONNECTIONS: usize = 256;
+/// A tunnel with no bytes in either direction for this long is dropped.
+/// Streams that legitimately idle longer (SSE) reconnect at the app
+/// layer; keeping sockets forever is the worse failure.
+const TUNNEL_IDLE: Duration = Duration::from_secs(1800);
+/// Idle bound for a plain HTTP response body.
+const HTTP_IDLE: Duration = Duration::from_secs(300);
+/// A peer that stops reading must not pin a writer forever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 const FORBIDDEN: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const BAD_REQUEST: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const BAD_GATEWAY: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const OVERLOADED: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+static LIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Decrements the live-connection count when a worker ends, including
+/// on panic paths.
+struct ConnectionGuard;
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// One verified filtering event: a real decision this browser made
 /// and enforced (a request answered 403 / refused, a YouTube
@@ -246,9 +274,16 @@ pub fn start(engine: core::SharedEngine, shared: SharedBlock) -> io::Result<Prox
     let port = listener.local_addr()?.port();
     let _ = thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            if LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+                let mut stream = stream;
+                let _ = stream.write_all(OVERLOADED);
+                continue;
+            }
             let engine = Arc::clone(&engine);
             let shared = Arc::clone(&shared);
             let _ = thread::spawn(move || {
+                let _guard = ConnectionGuard;
                 let _ = handle(stream, &engine, &shared);
             });
         }
@@ -290,6 +325,15 @@ fn connect_tunnel(
     engine: &core::SharedEngine,
     shared: &SharedBlock,
 ) -> io::Result<()> {
+    // CONNECT takes `host:port` (port optional), never a userinfo or
+    // whitespace-bearing authority. Reject before DNS so a hostile
+    // local client cannot smuggle oddities into resolution or logs.
+    if !valid_authority(target) {
+        return client.write_all(BAD_REQUEST);
+    }
+    let Some(address) = connect_address(target, "https") else {
+        return client.write_all(BAD_REQUEST);
+    };
     let url = format!("https://{target}/");
     // Native interception (when installed) already decided with the
     // full URL and per-tab origin. Re-deciding here on the host alone
@@ -318,9 +362,13 @@ fn connect_tunnel(
             Ok(None) => {}
         }
     }
-    let Ok(mut server) = dial(target) else {
+    let Ok(mut server) = dial(&address) else {
         return client.write_all(BAD_GATEWAY);
     };
+    let _ = server.set_read_timeout(Some(TUNNEL_IDLE));
+    let _ = server.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = client.set_read_timeout(Some(TUNNEL_IDLE));
+    let _ = client.set_write_timeout(Some(WRITE_TIMEOUT));
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     if !body.is_empty() {
         server.write_all(body)?;
@@ -396,6 +444,8 @@ fn forward_http(
     let Ok(mut server) = dial(&address) else {
         return client.write_all(BAD_GATEWAY);
     };
+    let _ = server.set_read_timeout(Some(HTTP_IDLE));
+    let _ = server.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut request = Vec::new();
     request.extend_from_slice(method.as_bytes());
     request.push(b' ');
@@ -563,6 +613,17 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Authority sanity shared by CONNECT targets and absolute-form HTTP
+/// URLs: printable ASCII, bounded length, no userinfo. Spaces are
+/// already impossible in a request line; this also keeps logs and DNS
+/// inputs unambiguous.
+fn valid_authority(authority: &str) -> bool {
+    !authority.is_empty()
+        && authority.len() <= 1024
+        && !authority.contains('@')
+        && authority.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// `(scheme, authority, origin-form path)` for an absolute http(s) URL.
 fn split_target(target: &str) -> Option<(&str, &str, String)> {
     let (scheme, rest) = target.split_once("://")?;
@@ -571,7 +632,7 @@ fn split_target(target: &str) -> Option<(&str, &str, String)> {
     }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() {
+    if !valid_authority(authority) {
         return None;
     }
     let tail = &rest[authority_end..];
@@ -607,7 +668,11 @@ fn connect_address(authority: &str, scheme: &str) -> Option<String> {
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => {
-            if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            if host.is_empty()
+                || host.contains(':')
+                || port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             (host, port.parse().ok()?)
@@ -1036,5 +1101,28 @@ mod tests {
         assert_eq!(super::BlockScope::Tab.label(), "tab");
         assert_eq!(super::BlockScope::Page.label(), "page");
         assert_eq!(super::BlockScope::Profile.label(), "profile");
+    }
+
+    #[test]
+    fn authority_validation_rejects_userinfo_and_controls() {
+        assert!(super::valid_authority("example.com:443"));
+        assert!(super::valid_authority("[::1]:8080"));
+        assert!(!super::valid_authority(""));
+        assert!(!super::valid_authority("user@example.com"));
+        assert!(!super::valid_authority("bad host"));
+        assert!(!super::valid_authority("bad\thost"));
+        assert!(!super::valid_authority(&"a".repeat(1025)));
+    }
+
+    #[test]
+    fn absolute_url_with_userinfo_is_rejected() {
+        let shared = shared_on();
+        let proxy = start(lists(""), shared).unwrap();
+        let mut client = connect(&proxy);
+        client
+            .write_all(b"GET http://user@example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        let response = read_all(&mut client);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }
 }

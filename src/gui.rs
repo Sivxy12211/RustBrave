@@ -1210,6 +1210,10 @@ impl App {
                 tab.js_errors = 0;
                 tab.nav_ts = unix_secs();
                 tab.is_newtab = false;
+                // A settings tab that follows an external link is a
+                // normal web tab from that point on: internal-page IPC
+                // gates must not stay open to arbitrary page script.
+                tab.is_settings = false;
                 (tab.title.clone(), tab.is_incognito)
             }
             None => return,
