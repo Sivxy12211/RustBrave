@@ -9,11 +9,18 @@
 <p align="center">A Brave-style browser for Windows in a single native Rust binary riding the<br>
 system WebView2 engine. No bundled Chromium, no telemetry, no account.</p>
 
-## Download
+<p align="center">
+  <a href="../../releases/latest/download/rustbravesetup.exe"><img src="https://img.shields.io/badge/download-v2.0.0-ff7a29" alt="Download v2.0.0"></a>
+  <a href="https://github.com/Sivxy12211/RustBrave/actions/workflows/ci.yml"><img src="https://github.com/Sivxy12211/RustBrave/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2011-lightgrey" alt="Platform">
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License"></a>
+</p>
 
-Grab **[rustbravesetup.exe](../../releases/latest/download/rustbravesetup.exe)** from the
-[Releases page](../../releases) and run it — per-user install, no administrator rights
-needed. Requires the Microsoft Edge WebView2 Runtime (preinstalled on Windows 11).
+<p align="center"><a href="../../releases/latest/download/rustbravesetup.exe"><b>Download rustbravesetup.exe</b></a> — per-user install, no administrator rights. Requires the Microsoft Edge WebView2 Runtime (preinstalled on Windows 11).</p>
+
+<p align="center">
+  <img src="assets/rustbrave-preview.png" alt="RustBrave New Tab" width="720">
+</p>
 
 ## Features
 
