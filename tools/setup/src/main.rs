@@ -30,10 +30,17 @@ const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uni
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(pos) = args.iter().position(|a| a == "--uninstall-now")
-        && let Some(dir) = args.get(pos + 1)
-    {
-        uninstall_now(Path::new(dir));
+    if let Some(pos) = args.iter().position(|a| a == "--uninstall-now") {
+        // Guard: this headless mode recursively deletes a directory,
+        // so it must refuse anything but the real per-user install
+        // dir. A same-user process passing an arbitrary path (social
+        // engineering, stray script) must not become a delete-anything
+        // primitive.
+        if let Some(dir) = args.get(pos + 1)
+            && is_install_dir(Path::new(dir))
+        {
+            uninstall_now(Path::new(dir));
+        }
         return ExitCode::SUCCESS;
     }
     let uninstall = args.iter().any(|a| a == "--uninstall");
@@ -50,6 +57,19 @@ fn install_dir() -> PathBuf {
         return PathBuf::from(local).join("Programs").join("RustBrave");
     }
     std::env::temp_dir().join("RustBrave")
+}
+
+/// True only for the exact per-user install directory (canonical
+/// comparison where possible, lexical otherwise).
+fn is_install_dir(dir: &Path) -> bool {
+    let expected = install_dir();
+    match (
+        std::fs::canonicalize(dir),
+        std::fs::canonicalize(&expected),
+    ) {
+        (Ok(actual), Ok(want)) => actual == want,
+        _ => dir == expected.as_path(),
+    }
 }
 
 fn start_menu_link() -> Option<PathBuf> {

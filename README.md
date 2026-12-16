@@ -17,11 +17,15 @@ needed. Requires the Microsoft Edge WebView2 Runtime (preinstalled on Windows 11
 
 ## Features
 
-- **Shields ad blocking** — Brave's `adblock-rust` engine: full EasyList rules
-  (`$options`, `$important`, regex), cosmetic filtering, starter lists seeded on first
-  run. Per-site toggle in the panel, with blocked counts per page and all-time.
+- **Shields ad blocking** — Brave's `adblock-rust` engine with full EasyList +
+  EasyPrivacy (auto-updated from easylist.to, verified before install), enforced at
+  WebView2's native `WebResourceRequested` interception (full URL, resource type,
+  initiating tab) with the loopback proxy as a second layer. Per-site toggle in the
+  Shields panel, which shows only verified counts: network blocks, cosmetic rules
+  applied, YouTube strips, and the recently blocked domains with reasons.
 - **YouTube without the ads** — in-stream ad placements stripped from player responses
-  (embedded response + fetch/XHR), the same technique serious blockers use.
+  (embedded response + fetch/XHR), gated by the same Shields state and counted when
+  they actually happen.
 - **Media controls** — speaker indicator on playing tabs (click to mute), plus a
   transient media popover with play/pause, volume and title.
 - **Calls built in** — WebView2-native microphone/camera prompts and the native
@@ -30,9 +34,10 @@ needed. Requires the Microsoft Edge WebView2 Runtime (preinstalled on Windows 11
   incognito tabs, downloads with a dangerous-file hold, favicons cached for offline use.
 - **Keyboard-first** — Ctrl+L / Ctrl+F / Ctrl+T / Ctrl+W / Ctrl+Tab, Ctrl+wheel zoom.
 
-Honest limits are documented in [spec/SPEC.md](spec/SPEC.md) (e.g. per-site Shields-down
-is best-effort for third-party HTTPS subresources, which a CONNECT proxy cannot
-attribute; panels expand the chrome instead of overlaying).
+Honest limits are documented in [spec/SPEC.md](spec/SPEC.md) and in
+[docs/REDESIGN-2026-12-16-REPORT.md](docs/REDESIGN-2026-12-16-REPORT.md) (e.g. the
+proxy layer still cannot attribute HTTPS CONNECT tunnels to a page, scriptlets are
+deliberately not executed, and some YouTube placements are server-side).
 
 ## Build from source
 
