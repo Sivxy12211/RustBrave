@@ -25,23 +25,23 @@ system WebView2 engine. No bundled Chromium, no telemetry, no account.</p>
   <img src="assets/rustbrave-preview.png" alt="RustBrave New Tab" width="800">
 </p>
 
-## ✨ Why RustBrave?
+## Why RustBrave?
 
-- 🛡️ **Shields adblocking** — Brave's `adblock-rust` engine with EasyList + EasyPrivacy, enforced at the network layer before ads ever load.
-- 📺 **Ad-free YouTube** — in-stream ad placements are stripped natively from player responses.
-- 🪶 **Featherweight** — a ~5 MB installer over the WebView2 runtime already on your PC. No bundled Chromium.
-- 🎨 **Yours** — New Tab shortcut tiles (drag to reorder, 5-second undo) and custom wallpapers.
-- 🔒 **Private by default** — zero telemetry. Your profile lives in your AppData, not on a server.
-- ⌨️ **Fast hands** — the keyboard shortcuts you already know: `Ctrl+L`, `Ctrl+T`, `Ctrl+Tab`, `Ctrl+F`, and friends.
+- **Shields adblocking** — Brave's `adblock-rust` engine with EasyList + EasyPrivacy, enforced at the network layer before ads ever load.
+- **Ad-free YouTube** — in-stream ad placements are stripped natively from player responses.
+- **Featherweight** — a ~5 MB installer over the WebView2 runtime already on your PC. No bundled Chromium.
+- **Yours** — New Tab shortcut tiles (drag to reorder, 5-second undo) and custom wallpapers.
+- **Private by default** — zero telemetry. Your profile lives in your AppData, not on a server.
+- **Fast hands** — the keyboard shortcuts you already know: `Ctrl+L`, `Ctrl+T`, `Ctrl+Tab`, `Ctrl+F`, and friends.
 
-## 🤔 Why you should use RustBrave
+## Why you should use RustBrave
 
 - You want a browser that **blocks ads before they download**, not one that hides them after.
 - You want a **small, native binary** instead of a 300 MB Chromium fork updating in the background.
 - You're on **Windows 10/11** and want something that starts instantly and stays out of your way.
 - You read [spec/SPEC.md](spec/SPEC.md) and like a project that documents exactly what its Shields do and don't do.
 
-## 🙅 Why you shouldn't (yet)
+## Why you shouldn't (yet)
 
 Honesty is part of the project. RustBrave is **not** a replacement for a mature browser if you need:
 
@@ -49,9 +49,9 @@ Honesty is part of the project. RustBrave is **not** a replacement for a mature 
 - **Cross-platform** — Windows only, by design.
 - **Sync and accounts** — no sync engine, no cloud. Your data is local, full stop.
 - **Battle-tested authenticated-site coverage** — Google account flows (Gmail, Classroom, Docs, Meet), Discord, ChatGPT, Gemini, and Microsoft 365 work in testing but have **not been systematically verified** behind login. See [docs/COMPAT-2026-12-16.md](docs/COMPAT-2026-12-16.md).
-- **Fingerprinting protection or cookie management** — Shields currently covers network + cosmetic blocking; see the [Roadmap](#️-roadmap).
+- **Fingerprinting protection or cookie management** — Shields currently covers network + cosmetic blocking; see the [Roadmap](#roadmap).
 
-## 📦 Install
+## Install
 
 **Download:** grab [rustbravesetup.exe](../../releases/latest/download/rustbravesetup.exe) from Releases — per-user install, no administrator rights. Requires the Microsoft Edge WebView2 Runtime (pre-installed on Windows 11). Verify your download against the published `.sha256` file.
 
@@ -66,7 +66,7 @@ pwsh tools/build-setup.ps1   # produces dist/rustbravesetup.exe
 
 Requires Rust 1.75+ (MSVC) and the Windows SDK.
 
-## 📚 Documentation
+## Documentation
 
 | Doc | What's in it |
 | --- | --- |
@@ -77,7 +77,7 @@ Requires Rust 1.75+ (MSVC) and the Windows SDK.
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability |
 
-## ⌨️ Keyboard shortcuts
+## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
@@ -90,7 +90,7 @@ Requires Rust 1.75+ (MSVC) and the Windows SDK.
 | `Ctrl + ,` | Settings |
 | `Ctrl + +/-` | Zoom in / out |
 
-## 🗺️ Roadmap
+## Roadmap
 
 Where RustBrave is and where it's going — stated plainly:
 
@@ -100,14 +100,14 @@ Where RustBrave is and where it's going — stated plainly:
 
 *(Not a promise calendar — a direction. Feature requests go in [Issues](../../issues).)*
 
-## 🤝 Contributing
+## Contributing
 
 PRs welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) first. Every change must pass `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and the UI/spec verification suites (CI enforces all of it).
 
-## 📄 License
+## License
 
 MIT — see [LICENSE](LICENSE). RustBrave is an independent project and is not affiliated with Brave Software, Microsoft, or the Chromium project.
 
 ---
 
-<p align="center"><i>If RustBrave saved you RAM, a star helps others find it. ⭐</i></p>
+<p align="center"><i>If RustBrave saved you RAM, a star helps others find it.</i></p>
